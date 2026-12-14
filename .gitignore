@@ -1,1 +1,27 @@
 openai_api_key.txt
+
+# Build / cache artifacts
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# OS / cloud-sync metadata
+*Zone.Identifier
+.DS_Store
+Thumbs.db
+
+# Archives (should not live in git; see archive/ for preserved copies on disk)
+*.zip
+
+# Local-only working/scratch directories
+/TestInput/
+/TestOutput/
+/Stage/
+/Completed/
+/tmp/
+/backups/
+
+# Superseded products, one-off backups, build zips, and other dead weight.
+# Kept on disk for reference, intentionally not tracked going forward.
+/archive/
+
