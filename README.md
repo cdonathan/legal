@@ -98,6 +98,60 @@ them.
    generic error unrelated to this integration (pre-existing `engine.py`
    code) — not yet confirmed whether it's transient or a real bug.
 
+### Plan — what's left before this ships
+
+**Phase 1 — Harden LC on EC2 (current phase)**
+- [ ] Add a bounded worker pool/concurrency cap for the property-level
+      fan-out (currently unbounded — a 137-tenant property fired off 137
+      threads at once in testing).
+- [ ] Confirm whether the Call 2 interpretation failure seen in testing was
+      transient or a real bug; add retry/backoff if it recurs.
+- [ ] Decide how to actually handle the missing embedded-review-UI gap:
+      either build a minimal review screen inside LC, or explicitly define
+      and document the fallback behavior (e.g. never hard-fail on an
+      ambiguous folder match — always proceed with the best guess flagged,
+      the same way the pipeline already handles unresolved handwriting).
+- [ ] Confirm the "literal `Tenants/` folder" convention with SJ — it's
+      inferred from one real property, not confirmed to generalize to
+      every property's folder structure.
+- [ ] Resolve the `agreement_type` gap SJ's own v3 doc flags as open (§8):
+      how does LC know if a folder is PSA vs. lease when a property-level
+      launch doesn't carry `agreement_type` per tenant.
+
+**Phase 2 — Package for a real install**
+- [ ] Decide the deployment artifact for SJ's server: the existing
+      PyInstaller exe path (`build_exe.py`), a plain Python service, or
+      containerized.
+- [ ] Write the actual install runbook: secrets handoff, the reverse-proxy
+      rule SJ needs to add, port, how to push an update later.
+
+**Phase 3 — Move onto SJ's server**
+- [ ] SJ adds their reverse-proxy rule (`/legal-companion/* -> LC`).
+- [ ] Hand off `SJ_LC_JWT_SECRET` and `LC_DELIVERABLES_API_KEY` out-of-band.
+- [ ] Install LC on SJ's server; confirm the Graph credential (already
+      scoped to SJ's own tenant, so this should be a non-issue) still
+      resolves correctly from the new location.
+- [ ] Treat this move itself as a release, not an ongoing dev loop — see
+      "Deployment target" above for why.
+
+**Phase 4 — Real end-to-end test with SJ's UI**
+- [ ] SJ builds their side — the launch button, JWT minting, and the
+      deliverables-polling loop — against the documented contract.
+- [ ] Run one real tenant-level launch fully end to end: real button click
+      → real browser redirect → real JWT → LC processes → SJ polls → SJ
+      downloads the files.
+- [ ] Run one real property-level launch end to end.
+- [ ] Confirm SJ's UI correctly surfaces `metadata.confidence_flags` /
+      `unresolved_handwriting` if they intend to show that to their users.
+
+**Phase 5 — Production readiness**
+- [ ] Rotation policy for all three secret pairs.
+- [ ] Define how long LC retains a completed job's files before cleanup
+      (flagged as unresolved in SJ's own v3 doc, §8 — nothing currently
+      cleans up `WORK_DIR`).
+- [ ] Decide on monitoring/alerting for job failures (today, nothing beyond
+      the per-job `meta.json` error field — no aggregate visibility).
+
 ### How to test this without SJ's real UI
 
 Mint a signed test JWT yourself and hit the running app directly — this is
