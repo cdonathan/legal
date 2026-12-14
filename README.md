@@ -89,6 +89,7 @@ them.
    ambiguous folder matches too). Today, a handwriting pause just reports
    "processing" until the pipeline's own timeout elapses; an ambiguous
    folder match is a hard failure with the candidate list in the error.
+   This is a real build item in Phase 1 below, not a documentation gap.
 3. **Deployment target:** LC is currently running on a test EC2 instance,
    not co-located on SJ's server the way v3 assumes (reverse proxy to
    `127.0.0.1:8092`). The plan is to finish/harden on EC2 first, then do a
@@ -106,11 +107,32 @@ them.
       threads at once in testing).
 - [ ] Confirm whether the Call 2 interpretation failure seen in testing was
       transient or a real bug; add retry/backoff if it recurs.
-- [ ] Decide how to actually handle the missing embedded-review-UI gap:
-      either build a minimal review screen inside LC, or explicitly define
-      and document the fallback behavior (e.g. never hard-fail on an
-      ambiguous folder match — always proceed with the best guess flagged,
-      the same way the pipeline already handles unresolved handwriting).
+- [ ] **Build the embedded HITL review UI.** This is a real, committed task,
+      not optional — SJ's spec assumes LC is fully self-contained for human
+      review (§4: "none of this reaches your systems"), and right now
+      there is no page a reviewer can actually use:
+  - [ ] A review screen inside LC's webapp (served from `legal_companion.py`,
+        not the existing `static/index.html` wizard, which assumes a local
+        user driving the whole upload-to-download flow) that a human opens
+        for a given `job_id` to see what's flagged.
+  - [ ] Wire it to the pipeline's *existing* verification machinery —
+        `GET /api/status/{job_id}`, `GET /api/verify-screenshot/{job_id}/{field}`,
+        `POST /api/verify/{job_id}` already do the real work for handwriting
+        confirmation; today only the local wizard UI calls them, SJ-originated
+        jobs have no page that does.
+  - [ ] Add the second kind of review item SJ's v3 doc also calls for (§3.2
+        step 4) that doesn't exist in the pipeline at all yet: an ambiguous
+        or failed tenant-folder match. Today that's a hard failure in
+        `legal_companion.py` (see `_run_legal_companion_resolution`) — it
+        needs to instead pause and show the candidate folder list for a
+        human to pick from, the same way a flagged field pauses for
+        confirmation.
+  - [ ] Match the one-continuously-updating-page UX SJ's doc describes:
+        launch → waiting screen → (review screen, if anything's flagged) →
+        finished-summary screen with the "Return to SeedJura" link back to
+        `return_url`. Right now `/legal-companion/launch` only ever returns
+        a static "processing started" confirmation page — there's nothing
+        after it.
 - [ ] Confirm the "literal `Tenants/` folder" convention with SJ — it's
       inferred from one real property, not confirmed to generalize to
       every property's folder structure.
