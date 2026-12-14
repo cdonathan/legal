@@ -16,13 +16,28 @@ REM Create venv if needed
 IF NOT EXIST venv (
     echo Creating virtual environment...
     python -m venv venv
+    IF ERRORLEVEL 1 (
+        echo ERROR: Failed to create virtual environment.
+        pause
+        exit /b 1
+    )
 )
 
 call venv\Scripts\activate
+IF ERRORLEVEL 1 (
+    echo ERROR: Failed to activate virtual environment.
+    pause
+    exit /b 1
+)
 
 REM Install dependencies
 echo Installing dependencies...
 pip install -q -r requirements.txt
+IF ERRORLEVEL 1 (
+    echo ERROR: Failed to install dependencies.
+    pause
+    exit /b 1
+)
 
 REM Check for LibreOffice (needed for real track changes and PDF)
 where soffice >nul 2>&1
@@ -46,3 +61,11 @@ echo ============================================================
 echo.
 
 uvicorn app:app --host 0.0.0.0 --port 8083
+IF ERRORLEVEL 1 (
+    echo.
+    echo ERROR: Server failed to start. See error above.
+    pause
+    exit /b 1
+)
+
+pause

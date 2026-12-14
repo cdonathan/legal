@@ -83,7 +83,10 @@ class ClauseRepository:
 
     def _fetch_from_sql_server(self, form_type: str) -> list[ClauseRecord]:
         """Query SQL Server for clauses by form_type."""
-        import pymssql
+        try:
+            import pymssql
+        except ImportError:
+            raise ConnectionError("pymssql not installed — using SQLite fallback")
 
         conn = pymssql.connect(**self.sql_config)
         cur = conn.cursor(as_dict=True)

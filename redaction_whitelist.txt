@@ -16260,3 +16260,19 @@ dbr
 ocp
 ompulsory
 occ
+
+# PSA legal terms added 2026-06-10
+price
+allocation
+orthopedic
+sanctioned
+obstruct
+majesty
+donetsk
+luhansk
+corrupt
+electing
+consenting
+holdback
+terrorism
+territory
