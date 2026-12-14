@@ -1,261 +1,146 @@
-# Contract Redaction System
+# redact — SeedJura Agreement Summary / Legal Companion
 
-A comprehensive 4-phase document redaction system that combines pattern-based redaction with AI-powered redaction using OpenAI GPT-4o-mini.
+**Start here if you're picking this repo back up in a new session.** This file
+describes the current state of the project, not a fixed spec — keep it
+updated as things change.
 
-## Overview
+## What's actually live here
 
-This system processes legal contracts through four distinct phases to ensure comprehensive redaction of personally identifiable information (PII) and sensitive data while preserving document structure and legal terminology.
+The live product is **`lease_summary_app/`** — a FastAPI app (branded
+"SeedJura Agreement Summary") that takes a lease or PSA (PDF/DOCX), extracts
+every key term with AI, verifies it against the source text, and populates a
+Word template. It runs single-file or multi-file (merging an original lease
+with all its amendments, tracking history).
 
-## System Architecture
+- Full pipeline/architecture detail: `lease_summary_app/SUMMARY_APP.md`
+  (read this — and the session summaries it points to — before changing
+  extraction behavior; real bugs were found and fixed against real leases).
+- Run it: `cd lease_summary_app && python launcher.py` (opens a local web
+  server + browser). Packaged as a standalone exe via `build_exe.py`.
+- AI backend: migrated from OpenAI to **AWS Bedrock** (Claude Sonnet 4.5,
+  `us-east-1`) — `engine.py`'s function/variable names still say "openai" in
+  places; that's a naming leftover, not a dual-backend setup.
 
-```
-Phase 1: Pattern Redaction → Phase 2: Chunking → Phase 3: AI Redaction → Phase 4: Reassembly
-```
+Everything else at the repo root that *isn't* `lease_summary_app/` is either
+reference material (`docs/`, `fixtures/`) or retired prior products kept on
+disk but not tracked in git (`archive/` — ai_attorney, the old 4-phase
+"redact-system" pipeline, a C# provisions API, a SharePoint reporting
+portal, etc.). See `git log` on this repo for how/why those got split out.
 
-## Phase Breakdown
+## Active work: Legal Companion (SJ ↔ LC handoff)
 
-### Phase 1: Pattern-Based Redaction
-- **Purpose**: Identify and redact structured PII using regex patterns
-- **Input**: Original contract files (.mhtml, .txt)
-- **Output**: Pattern-redacted document with summary
-- **Location**: `C:\seedJura\contracts\phase1\`
+SeedJura ("SJ") is building a UI where a user can summarize one tenant's
+lease, or a whole property's leases grouped by tenant, by clicking a button
+that launches into **this app** ("LC" = Legal Companion). That integration
+lives in `lease_summary_app/legal_companion.py` + `graph_client.py`.
 
-**What gets redacted:**
-- Addresses (street numbers + suffixes)
-- City, State, ZIP codes
-- Dollar amounts and financial figures
-- Email addresses
-- Phone numbers
-- Dates in specific contexts
+**The authoritative spec is NOT in this repo** — it's
+`C:\seedJura\SJ_Handoff_Documentation\SJ_BUILD_GUIDE.md` (v3) on the dev
+machine. Read that before touching this integration; an earlier v2 draft
+(archived under `archive/other_branch_scaffolding/redact-platform/docs/`)
+described a different, abandoned design (an internal folder API SJ would
+build) — don't build against that one.
 
-**What gets flagged:**
-- Non-whitelisted words for manual review
-- Potential entity names and proper nouns
+### Current state (verified live against a real SJ SharePoint tenant)
 
-### Phase 2: Chunking
-- **Purpose**: Break documents into manageable chunks with random hash IDs
-- **Input**: Phase 1 redacted documents
-- **Output**: Random hash-named chunks + mapping file
-- **Location**: `C:\seedJura\contracts\phase2\`
+- `legal_companion.py` verifies a signed JWT SJ redirects the user's browser
+  to (`GET /legal-companion/launch?token=...`), then resolves the real
+  document location via Microsoft Graph and hands off to the existing
+  pipeline (`_run_multi_file_pipeline` in `app.py` — the same code path a
+  browser folder-upload uses).
+- Two launch shapes, told apart by folder structure, not by claim shape:
+  - **Tenant-level** (`tenant_names` + `suite_name` present — the shape SJ's
+    v3 doc actually documents): recursively fuzzy-matches those signals
+    against folder names (`graph_client.find_tenant_folder`) to find the
+    tenant's own folder.
+  - **Property-level** (`property_id` only — *not* in SJ's v3 doc; inferred
+    from one real sample token SJ sent): if a literal `Tenants/` folder
+    exists, fans out one independent background job per tenant subfolder.
+    Confirm this generalizes with SJ before relying on it.
+- SJ polls `GET /api/v1/jobs/{job_id}/deliverables` (and
+  `.../deliverables/{kind}`) for `docx`/`xml`/`json` — this now actually
+  works; the JSON file previously was never saved into the job's own
+  directory (only to the user's local output folder), fixed in `app.py`.
 
-**Features:**
-- 1000-word chunks (configurable)
-- Random 12-character hash IDs for security
-- JSON mapping file for reassembly
-- Preserves word boundaries
+### Secrets (none of these are in this repo, and shouldn't be)
 
-### Phase 3: AI Redaction
-- **Purpose**: Advanced redaction using OpenAI GPT-4o-mini
-- **Input**: Phase 2 chunks
-- **Output**: AI-redacted chunks
-- **Location**: `C:\seedJura\contracts\phase3\`
+All in `C:\seedJura\` on the dev machine, following the pattern in
+`legal_companion.py`/`graph_client.py` (env var first, then one of these
+files):
 
-**Features:**
-- Parallel processing (5 concurrent workers)
-- GPT-4o-mini model enforcement
-- Comprehensive PII detection
-- Rate limiting and error handling
+| File | What it is |
+|---|---|
+| `sj_lc_jwt_secret.txt` | HS256 secret SJ signs the launch JWT with |
+| `lc_deliverables_api_key.txt` | Key SJ sends as `x-service-key` when polling |
+| `lc_graph_tenant_id.txt` / `lc_graph_client_id.txt` / `lc_graph_client_secret.txt` | Azure AD app registration ("SeedJura Legal Intelligence") with `Files.ReadWrite.All` on SJ's tenant — this is what actually talks to SharePoint |
 
-### Phase 4: Reassembly
-- **Purpose**: Reconstruct final document in original format
-- **Input**: Phase 3 AI-redacted chunks + mapping
-- **Output**: Final redacted document
-- **Location**: `C:\seedJura\contracts\phase4\`
+If any of these are missing, the app logs/generates the JWT ones itself on
+first run; the Graph ones **cannot** be auto-generated (Azure-issued) — if
+missing, `graph_client.py` raises a clear error telling you where to put
+them.
 
-## Installation & Setup
+### Known gaps (also flagged in `legal_companion.py`'s module docstring)
 
-### Prerequisites
-- Python 3.12+
-- OpenAI API key
-- Linux/WSL environment
+1. **No concurrency cap** on the property-level fan-out — a 137-tenant test
+   property spawned 137 threads at once. Needs a bounded worker pool before
+   this goes near production.
+2. **No embedded review UI.** SJ's spec assumes LC has its own self-contained
+   screen for human review (handwritten-date confirmation, and now
+   ambiguous folder matches too). Today, a handwriting pause just reports
+   "processing" until the pipeline's own timeout elapses; an ambiguous
+   folder match is a hard failure with the candidate list in the error.
+3. **Deployment target:** LC is currently running on a test EC2 instance,
+   not co-located on SJ's server the way v3 assumes (reverse proxy to
+   `127.0.0.1:8092`). The plan is to finish/harden on EC2 first, then do a
+   one-time install onto SJ's server — treat that move as a deployment
+   step, not an ongoing dev environment.
+4. One AI "interpretation" call failed once during live testing with a
+   generic error unrelated to this integration (pre-existing `engine.py`
+   code) — not yet confirmed whether it's transient or a real bug.
 
-### Required Python Packages
-```bash
-pip install openai --break-system-packages
-```
+### How to test this without SJ's real UI
 
-### Setup
-1. Clone/download the redaction system files
-2. Create OpenAI API key file:
-   ```bash
-   echo "your-api-key-here" > openai_api_key.txt
-   ```
-3. Ensure directory structure exists:
-   ```
-   C:\seedJura\contracts\
-   ├── phase1\
-   ├── phase2\
-   ├── phase3\
-   └── phase4\
-   ```
+Mint a signed test JWT yourself and hit the running app directly — this is
+how the integration was verified above, entirely independent of SJ's actual
+button/backend:
 
-## Usage
-
-### Complete Pipeline (Recommended)
-Process a contract through all 4 phases:
-```bash
-cd ~/redact
-python3 pipeline.py /path/to/contract.mhtml
-```
-
-### Individual Phases
-Run phases separately if needed:
-
-**Phase 1 - Pattern Redaction:**
-```bash
-python3 redact_and_save.py
-```
-
-**Phase 2 - Chunking:**
-```bash
-python3 chunk_file.py
-```
-
-**Phase 3 - AI Redaction:**
-```bash
-python3 phase3_openai.py
-```
-
-**Phase 4 - Reassembly:**
-```bash
-python3 phase4_reassemble.py
-```
-
-## File Structure
-
-```
-~/redact/
-├── README.md                          # This file
-├── pipeline.py                        # Complete 4-phase pipeline
-├── redactor.py                        # Phase 1 redaction engine
-├── redaction_whitelist.txt            # Safe words whitelist
-├── chunk_file.py                      # Phase 2 chunking
-├── phase3_openai.py                   # Phase 3 AI processing
-├── phase4_reassemble.py               # Phase 4 reassembly
-├── openai_prompt.txt                  # AI redaction instructions
-├── openai_api_key.txt                 # OpenAI API key (create this)
-└── contracts/                         # Local contract storage
-```
-
-## Configuration Files
-
-### Whitelist (`redaction_whitelist.txt`)
-Contains ~800 safe words that should NOT be redacted:
-- Legal terminology
-- Common business terms
-- Function words (articles, prepositions)
-- Generic location terms
-
-### OpenAI Prompt (`openai_prompt.txt`)
-Instructions for GPT-4o-mini redaction:
-- What to redact vs. preserve
-- Output format requirements
-- Comprehensive PII categories
-
-## Output Examples
-
-### Phase 1 Output
-```
-Original: "John Smith, 123 Main Street, Anytown, CA 90210"
-Redacted: "[REDACTED], [REDACTED], [REDACTED]"
-```
-
-### Phase 3 AI Enhancement
-```
-Original: "The buyer, John Smith, agrees to purchase..."
-AI Redacted: "The buyer, [REDACT], agrees to purchase..."
-```
-
-### Final Document
-- All PII replaced with `[REDACT]`
-- Legal structure preserved
-- Original formatting maintained
-- Comprehensive redaction summary
-
-## Security Features
-
-- **Random hash chunk IDs** prevent identification without mapping
-- **Parallel processing** with isolated failures
-- **API key file storage** (not environment variables)
-- **Comprehensive logging** for audit trails
-- **Mapping files** required for reassembly
-
-## Performance
-
-- **Phase 1**: ~2-3 seconds per document
-- **Phase 2**: ~1 second per document
-- **Phase 3**: ~30-60 seconds (depends on chunk count and API response)
-- **Phase 4**: ~1-2 seconds per document
-
-**Total processing time**: ~1-2 minutes per contract
-
-## Supported File Types
-
-- **Primary**: .mhtml files (web-saved contracts)
-- **Secondary**: .txt files
-- **Future**: .pdf support (requires additional libraries)
-
-## Error Handling
-
-- Individual chunk failures don't stop processing
-- Failed chunks are logged and reported
-- Original content preserved on API failures
-- Comprehensive error messages and debugging info
-
-## Customization
-
-### Adjust Chunk Size
-Edit `chunk_size=1000` in chunking functions
-
-### Modify Redaction Patterns
-Edit patterns in `redactor.py`:
 ```python
-self.patterns = [
-    (r'pattern_regex', 'LABEL'),
-    # Add custom patterns here
-]
+import jwt, time, uuid
+secret = open(r"C:\seedJura\sj_lc_jwt_secret.txt").read().strip()
+now = int(time.time())
+payload = {
+    "sub": "someone@seedjura.com",
+    "folder_id": "<a real SharePoint folder sharing URL>",
+    "tenant_names": ["Aldo"], "suite_name": "E0010",  # tenant-level
+    # or: "property_id": "29",                         # property-level
+    "return_url": "/PRM/PropertyDetails/29",
+    "jti": str(uuid.uuid4()), "iat": now, "exp": now + 60,
+    "iss": "seedjura", "aud": "legal-companion",
+}
+print(jwt.encode(payload, secret, algorithm="HS256"))
 ```
 
-### Update Whitelist
-Add safe words to `redaction_whitelist.txt`
+Then `GET /legal-companion/launch?token=<that>` and poll
+`GET /api/v1/jobs/{job_id}/deliverables` with
+`x-service-key: <lc_deliverables_api_key.txt>`.
 
-### Customize AI Prompt
-Modify `openai_prompt.txt` for different redaction requirements
+## Repo layout (post-reorg)
 
-## Troubleshooting
+- `lease_summary_app/` — the live product.
+- `lease_summary_tool.py`, `redactor.py`, `redaction_whitelist.txt` — root-level
+  because `lease_summary_app` actually imports/loads them from the parent
+  dir at runtime. Don't move them without updating `build_exe.py`'s
+  PyInstaller `datas` list too.
+- `docs/` — project docs and session notes, tracked.
+- `fixtures/` — sample contracts/NDAs/redline outputs used for testing, tracked.
+- `archive/` — retired products and one-off backups, kept on disk,
+  **gitignored** (not tracked going forward — see `.gitignore`).
+- `TestInput/`, `TestOutput/`, `Stage/`, `Completed/`, `tmp/`, `backups/` —
+  local scratch directories, gitignored.
 
-### Common Issues
+## Branch
 
-**"No OpenAI API key found"**
-- Ensure `openai_api_key.txt` exists with valid key
-
-**"No chunks found"**
-- Check that previous phases completed successfully
-- Verify directory permissions
-
-**"Rate limit exceeded"**
-- Reduce parallel workers in Phase 3
-- Add delays between API calls
-
-**"Permission denied"**
-- Ensure WSL has access to Windows directories
-- Check file permissions
-
-### Debug Mode
-Add print statements or logging to individual phase scripts for detailed debugging.
-
-## License
-
-This system is designed for document redaction and PII protection. Use responsibly and in compliance with applicable privacy laws.
-
-## Support
-
-For issues or questions:
-1. Check error messages and logs
-2. Verify file permissions and API keys
-3. Test individual phases separately
-4. Review configuration files
-
----
-
-**Note**: This system processes sensitive legal documents. Always verify redaction quality and completeness before using redacted documents in production environments.
+This work is on `lease-summary-multi-file` (pushed to
+`github.com:cdonathan/legal.git`). Other branches (`master`,
+`ai-attorney-v3-cascade`, `redact-system`, `main`) are earlier, unrelated
+product generations in the same repo's history.
