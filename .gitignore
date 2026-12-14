@@ -25,3 +25,10 @@ Thumbs.db
 # Kept on disk for reference, intentionally not tracked going forward.
 /archive/
 
+# lease_summary_app: local machine config, auto-generated form backups,
+# and ad hoc debug/regression scripts - none of this is shared source.
+lease_summary_app/user_settings.json
+lease_summary_app/*.backup_*.docx
+lease_summary_app/_check_*.py
+lease_summary_app/_regression_*.py
+

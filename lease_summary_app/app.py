@@ -106,6 +106,15 @@ def _resolve_error_code(e: Exception, kind: str) -> str:
 
 app = FastAPI(title="SeedJura Agreement Summary")
 
+# Legal Companion (SJ <-> LC) integration routes - see legal_companion.py
+# and SJ_Handoff_Documentation/SJ_BUILD_GUIDE.md. Imported after `app` is
+# created but before WORK_DIR/_save_meta/_load_meta below are assigned;
+# that's fine, legal_companion.py only imports those lazily inside its
+# request handlers (avoiding a circular import at module-load time), by
+# which point this module has fully finished executing.
+from legal_companion import router as legal_companion_router
+app.include_router(legal_companion_router)
+
 # Initialize logging
 get_logger()
 log_info("Application starting up")
@@ -600,6 +609,26 @@ def _run_single_file_pipeline(
             xf.write(xml_content)
         job_meta["xml_path"] = xml_path
         job_meta["xml_filename"] = xml_filename
+
+        # Also persist the JSON data sidecar into job_dir itself, not just
+        # the user's configured output folder below - API consumers (e.g.
+        # the Legal Companion deliverables endpoint) retrieve files by
+        # job_id regardless of whether an output folder is even configured.
+        json_filename = Path(filename).stem + "_data.json"
+        json_path = os.path.join(job_dir, json_filename)
+        with open(json_path, "w", encoding="utf-8") as jf:
+            json.dump({
+                "source_file": filename,
+                "generated_at": datetime.now().isoformat(),
+                "agreement_type": agr.type_id,
+                "pii_count": len(pii_findings),
+                "fields_extracted": sum(1 for v in field_data.values() if v),
+                "fields_total": len(agr.fields),
+                "field_data": full_field_data,
+                "section_references": field_sections,
+            }, jf, indent=2)
+        job_meta["json_path"] = json_path
+        job_meta["json_filename"] = json_filename
 
         # Auto-save to user's output folder
         settings = _load_settings()
@@ -1623,6 +1652,24 @@ def _run_multi_file_pipeline(
         with open(xml_path, "w", encoding="utf-8") as xf:
             xf.write(xml_content)
         job_meta["xml_filename"] = xml_filename
+
+        # Also persist the JSON data sidecar into job_dir itself, not just
+        # the user's configured output folder below - API consumers (e.g.
+        # the Legal Companion deliverables endpoint) retrieve files by
+        # job_id regardless of whether an output folder is even configured.
+        json_filename_jobdir = f"{folder_name}_multi_data.json"
+        json_path_jobdir = os.path.join(job_dir, json_filename_jobdir)
+        with open(json_path_jobdir, "w", encoding="utf-8") as jf:
+            json.dump({
+                "source_folder": folder_path,
+                "generated_at": datetime.now().isoformat(),
+                "documents": job_meta["documents"],
+                "fields_with_history": fields_with_history,
+                "field_data": final_field_data,
+                "normalized_dates": merged_dates,
+            }, jf, indent=2)
+        job_meta["json_path"] = json_path_jobdir
+        job_meta["json_filename"] = json_filename_jobdir
 
         # Auto-save to output folder
         settings = _load_settings()

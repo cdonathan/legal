@@ -118,7 +118,7 @@ def _build_table(doc, insert_before_element, header_fill, rows_spec, no_start=1)
 
     # Header row
     header_cells = table.rows[0].cells
-    headers = ["No.", "Categories", "Interpretation", "Raw Data"]
+    headers = ["No.", "Categories", "Summary", "Raw Data"]
     for i, htext in enumerate(headers):
         _write_cell(header_cells[i], [htext], bold=True, header=True)
         _set_cell_shading(header_cells[i], header_fill)

@@ -4,9 +4,9 @@ PSA Template Build Script
 One-time (re-runnable) build tool that creates SeedJura_PSA_Summary_FORM.docx
 from scratch, using the same 4-column table layout as the lease template:
 
-    No. | Categories | Interpretation | Raw Data
+    No. | Categories | Summary | Raw Data
 
-For every field, the Interpretation column carries the [!@Field_Int]
+For every field, the Summary column carries the [!@Field_Int]
 placeholder and the Raw Data column carries the [!@Field_Raw] placeholder
 (matching the suffix convention consumed by field_variants.py /
 populate_template()). Reuses the row/table-building helpers from

@@ -32,7 +32,6 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from lease_summary_tool import (
     ingest_document,
     redact_and_capture_pii,
-    get_openai_client,
     _normalize_text,
     _find_best_match,
     _map_normalized_pos_to_original,
@@ -41,8 +40,101 @@ from lease_summary_tool import (
     _verify_ai_anchor,
     _find_all_ai_anchor_positions,
     populate_template as _populate_template_raw,
-    AI_MODEL,
 )
+
+# ---------------------------------------------------------------------------
+# AWS Bedrock client (replaces the OpenAI client this pipeline used to call).
+#
+# Using Claude Sonnet 4.5 via the Bedrock Converse API. Nova Lite v1 was
+# evaluated as a cheaper alternative (while Claude Haiku 5.5's model-access
+# request was pending) but showed real accuracy regressions on real lease
+# documents (property name/address contamination, wrong section citations,
+# truncated extraction text) - not acceptable for summary quality, so we're
+# back on Sonnet. Sonnet 5.5 would be cheaper and benchmarks better than 4.5,
+# but this account doesn't have on-demand quota for it yet (request pending)
+# - revisit BEDROCK_MODEL_ID once that's approved. Haiku can similarly be
+# revisited once its Bedrock console access is approved. Swapping models
+# later is a one-line change to BEDROCK_MODEL_ID - every call site below
+# goes through get_openai_client()/AI_MODEL exactly as it did for OpenAI,
+# so nothing else in this file needs to change to try a different model.
+#
+# get_openai_client/AI_MODEL are kept as the names every existing call site
+# already uses (aliased to the Bedrock equivalents below) specifically so
+# none of the ~10 AI-calling functions in this file need to be touched -
+# only _call_openai_with_retry's internals (the actual wire call + response
+# parsing + error classification) change.
+# ---------------------------------------------------------------------------
+import boto3
+from botocore.config import Config as _BotoConfig
+
+BEDROCK_REGION = "us-east-1"
+BEDROCK_MODEL_ID = "us.anthropic.claude-sonnet-4-5-20250929-v1:0"
+AI_MODEL = BEDROCK_MODEL_ID
+
+
+def get_bedrock_client():
+    """
+    Fresh bedrock-runtime client per call, matching the old
+    get_openai_client()'s "construct on demand" behavior. Credentials come
+    from the standard AWS credential chain (env vars, ~/.aws/credentials,
+    IAM role) - no API-key file, unlike the OpenAI path this replaces.
+    Read timeout set generously (document text + long responses can take a
+    while) since boto3's default is much shorter than the 120s this
+    pipeline was built around.
+    """
+    return boto3.client(
+        "bedrock-runtime",
+        region_name=BEDROCK_REGION,
+        config=_BotoConfig(read_timeout=240, connect_timeout=10, retries={"max_attempts": 0}),
+    )
+
+
+# Alias so every existing `client = get_openai_client()` call site in this
+# file keeps working unchanged.
+get_openai_client = get_bedrock_client
+
+
+class _BedrockMessageShim:
+    """Mimics openai's response.choices[0].message so every existing
+    `response.choices[0].message.content` call site in this file (there are
+    7+) keeps working unchanged against a Bedrock Converse response."""
+    def __init__(self, text):
+        self.content = text
+
+
+class _BedrockChoiceShim:
+    def __init__(self, text):
+        self.message = _BedrockMessageShim(text)
+
+
+class _BedrockResponseShim:
+    def __init__(self, text):
+        self.choices = [_BedrockChoiceShim(text)]
+
+
+def _coerce_to_text(val) -> str:
+    """
+    Normalize one field's raw value from a parsed AI JSON response into a
+    plain string, regardless of which (valid-JSON) shape the model chose to
+    use for it. GPT-4o was consistent about only ever returning a string or
+    a {"text": "...", ...} object per field - every downstream consumer in
+    this pipeline (verify_and_expand's `.strip()` calls, interpretation,
+    retry) assumes that. Observed with Nova Lite: some fields come back as
+    a JSON array instead (e.g. splitting a multi-part answer into separate
+    list entries), which crashed every one of those `.strip()` call sites
+    with "'list' object has no attribute 'strip'" the moment it occurred.
+    Handles every shape defensively so a model's JSON formatting choice
+    can't take down the pipeline, rather than assuming it stays fixed.
+    """
+    if val is None:
+        return ""
+    if isinstance(val, str):
+        return val
+    if isinstance(val, list):
+        return "; ".join(_coerce_to_text(v) for v in val if v not in (None, ""))
+    if isinstance(val, dict):
+        return _coerce_to_text(val.get("text", "")) if "text" in val else str(val)
+    return str(val)
 
 from agreement_types import get_type, detect_agreement_type, list_types
 from agreement_types.base import AgreementType
@@ -216,53 +308,149 @@ def _make_ai_error(message: str, detail: str = "", kind: str = ""):
         return RuntimeError(message)
 
 
+def _messages_to_converse(messages):
+    """
+    Adapt the OpenAI chat-completions message shape this whole pipeline's
+    prompts are already written against ([{"role": "system", "content":
+    "..."}, {"role": "user", "content": "..."}]) into Bedrock Converse's
+    shape, which separates the system prompt into its own top-level `system`
+    param and wraps each message's content in a list of content blocks.
+    Every call site in this file always sends exactly one system + one user
+    message, but this loops generically rather than assuming that.
+    """
+    system_blocks = []
+    converse_messages = []
+    for m in messages:
+        if m["role"] == "system":
+            system_blocks.append({"text": m["content"]})
+        else:
+            converse_messages.append({"role": m["role"], "content": [{"text": m["content"]}]})
+    return system_blocks, converse_messages
+
+
 def _call_openai_with_retry(client, messages, max_tokens, max_retries=3, timeout=120):
     """
-    Call the OpenAI chat API with retry logic for transient failures.
+    Call AWS Bedrock (Converse API) with retry logic for transient
+    failures. Named _call_openai_with_retry (not renamed) because every
+    AI-calling function in this file already calls it under this name -
+    renaming it would mean touching ~10 call sites for no benefit.
+
     Raises AIServiceError with a user-friendly message on permanent failure.
     The raised error's `.kind` distinguishes failure categories so callers
     can react differently (e.g. a circuit breaker on repeated timeouts):
-      "timeout"  - every attempt exhausted its timeout (service is slow/hung)
-      "auth"     - bad/expired API key
-      "quota"    - billing/quota exhausted
-      "transient" - all retries failed for some other reason (network, etc.)
+      "timeout"   - every attempt exhausted its timeout (service is slow/hung)
+      "auth"      - access denied / model not enabled for this account
+      "transient" - all retries failed for some other reason (throttling,
+                    network, 5xx, etc.)
+
+    Unlike the OpenAI quota error (a hard, non-retryable "you're out of
+    money" signal), Bedrock's ThrottlingException is usually a transient
+    rate limit that genuinely benefits from backoff - so it's retried here
+    rather than failing immediately.
     """
     import time
+    from botocore.exceptions import ClientError, EndpointConnectionError
+
+    system_blocks, converse_messages = _messages_to_converse(messages)
+
+    # Permanent, non-retryable error codes - these mean something about the
+    # account/model/request is wrong, not that the service is momentarily
+    # unavailable, so retrying identically won't help.
+    #
+    # AccessDeniedException is deliberately NOT in this dict, even though it
+    # sounds permanent. Observed live on a model this account definitely has
+    # access to (Sonnet 4.5 succeeded on calls immediately before and after
+    # one that got AccessDeniedException, under concurrent batch load) - so
+    # for at least some models/accounts this code can be a transient blip
+    # from the cross-region inference profile, not a real denial. Previously
+    # treating it as instantly fatal silently dropped an entire interpretation
+    # batch (30/38 fields) on one flaky call. It now falls through to the
+    # generic retry-with-backoff path below; a truly denied model (e.g.
+    # Haiku 5.5 without console access) will just keep failing the same way
+    # across all retries and still surface the real error after max_retries.
+    _NO_RETRY_CODES = {
+        "ResourceNotFoundException": (
+            f"AWS Bedrock model {AI_MODEL} is not available for this "
+            "account/region. Check model access (and, for some Anthropic "
+            "models, the use-case-details form) in the Bedrock console.",
+            "auth",
+        ),
+        "ValidationException": (
+            "AWS Bedrock rejected the request as invalid (bad model ID, "
+            "malformed input, or a parameter out of range).",
+            "transient",
+        ),
+    }
+
+    # ResourceNotFoundException is ALSO overridden below for one specific
+    # message pattern. Confirmed live on Sonnet 4.5: a parallel-batch call
+    # got "This Model is marked by provider as Legacy and you have not been
+    # actively using the model in the last 30 days" while a standalone call
+    # to the exact same model succeeded seconds later - so for this message
+    # it's a transient/soft-throttle condition, not the permanent "use case
+    # details form not submitted" denial this code normally means (that one
+    # keeps failing identically no matter what, so it still won't retry
+    # itself into success - it'll just exhaust max_retries and surface the
+    # real error, same as before).
+    _RETRYABLE_MESSAGE_SNIPPETS = ("marked by provider as legacy",)
+
+    # Nova Lite v1 had a hard 10,000-token output ceiling (confirmed by
+    # testing - it rejected anything above that with ValidationException).
+    # Claude Sonnet 4.5 accepts the full 16384 this pipeline's call sites
+    # were tuned against (confirmed via live test), so no clamp needed here
+    # - leaving this as a no-op min() in case a future model reintroduces a
+    # lower ceiling; max_tokens itself is never above 16384 at any call site.
+    max_tokens = min(max_tokens, 16384)
 
     last_error = None
     timeout_count = 0
     for attempt in range(max_retries):
         try:
-            return client.chat.completions.create(
-                model=AI_MODEL,
-                messages=messages,
-                temperature=0.1,
-                max_tokens=max_tokens,
-                response_format={"type": "json_object"},
-                timeout=timeout,
+            response = client.converse(
+                modelId=AI_MODEL,
+                messages=converse_messages,
+                system=system_blocks,
+                inferenceConfig={"maxTokens": max_tokens, "temperature": 0.1},
             )
-        except Exception as e:
+            text = response["output"]["message"]["content"][0]["text"]
+            return _BedrockResponseShim(text)
+        except ClientError as e:
             last_error = e
-            err_str = str(e).lower()
-            err_type = type(e).__name__
-            if "timeout" in err_type.lower() or "timeout" in err_str:
+            code = e.response.get("Error", {}).get("Code", "")
+            aws_message = e.response.get("Error", {}).get("Message", "").lower()
+
+            is_soft_throttle = any(s in aws_message for s in _RETRYABLE_MESSAGE_SNIPPETS)
+            if code in _NO_RETRY_CODES and not is_soft_throttle:
+                message, kind = _NO_RETRY_CODES[code]
+                raise _make_ai_error(message, str(e), kind=kind)
+
+            # Everything else (ThrottlingException, ModelTimeoutException,
+            # ServiceUnavailableException, InternalServerException, or any
+            # code not explicitly classified above) — retry with backoff.
+            if "timeout" in code.lower():
                 timeout_count += 1
-
-            # Permanent errors — don't retry
-            if "authentication" in err_str or "api key" in err_str or "invalid_api_key" in err_str:
-                raise _make_ai_error(
-                    "OpenAI API authentication failed. Check that your API key "
-                    "is valid and has not expired.", str(e), kind="auth",
-                )
-            if "insufficient_quota" in err_str or "quota" in err_str or "billing" in err_str:
-                raise _make_ai_error(
-                    "OpenAI API quota exceeded or billing issue. Check your "
-                    "OpenAI account balance and usage limits.", str(e), kind="quota",
-                )
-
-            # Transient errors — retry with backoff
             if attempt < max_retries - 1:
                 wait = 2 ** attempt  # 1s, 2s, 4s
+                print(f"  AI call failed ({code or 'ClientError'}), retrying in {wait}s... "
+                      f"(attempt {attempt + 1}/{max_retries})")
+                time.sleep(wait)
+                continue
+        except (EndpointConnectionError, TimeoutError) as e:
+            last_error = e
+            timeout_count += 1
+            if attempt < max_retries - 1:
+                wait = 2 ** attempt
+                print(f"  AI call timed out, retrying in {wait}s... "
+                      f"(attempt {attempt + 1}/{max_retries})")
+                time.sleep(wait)
+                continue
+        except Exception as e:
+            last_error = e
+            err_type = type(e).__name__
+            if "timeout" in err_type.lower() or "timeout" in str(e).lower():
+                timeout_count += 1
+            if attempt < max_retries - 1:
+                wait = 2 ** attempt
                 print(f"  AI call failed ({err_type}), retrying in {wait}s... "
                       f"(attempt {attempt + 1}/{max_retries})")
                 time.sleep(wait)
@@ -271,13 +459,13 @@ def _call_openai_with_retry(client, messages, max_tokens, max_retries=3, timeout
     # All retries exhausted
     if timeout_count == max_retries:
         raise _make_ai_error(
-            f"OpenAI request timed out on all {max_retries} attempts ({timeout}s each). "
+            f"AWS Bedrock request timed out on all {max_retries} attempts. "
             "The service appears to be slow or unresponsive right now.",
             str(last_error), kind="timeout",
         )
     raise _make_ai_error(
-        "Could not reach the OpenAI service after several attempts. "
-        "Check your internet connection and try again.",
+        "Could not reach AWS Bedrock after several attempts. "
+        "Check your AWS credentials/network and try again.",
         str(last_error), kind="transient",
     )
 
@@ -485,14 +673,14 @@ def analyze_with_ai(
 
     for key, val in parsed.items():
         if isinstance(val, dict):
-            field_data[key] = val.get("text", "")
-            anchors[key] = val.get("anchor", "")
+            field_data[key] = _coerce_to_text(val.get("text", ""))
+            anchors[key] = _coerce_to_text(val.get("anchor", ""))
             if "date" in val and val["date"]:
-                dates[key] = val["date"]
+                dates[key] = _coerce_to_text(val["date"])
             if "section" in val and val["section"]:
-                sections[key] = val["section"]
+                sections[key] = _coerce_to_text(val["section"])
         else:
-            field_data[key] = val if val else ""
+            field_data[key] = _coerce_to_text(val)
             anchors[key] = ""
 
     filled = sum(1 for v in field_data.values() if v)
@@ -515,14 +703,14 @@ def _parse_extraction_json(parsed: dict) -> Tuple[dict, dict, dict, dict]:
     field_data, anchors, dates, sections = {}, {}, {}, {}
     for key, val in (parsed or {}).items():
         if isinstance(val, dict):
-            field_data[key] = val.get("text", "")
-            anchors[key] = val.get("anchor", "")
+            field_data[key] = _coerce_to_text(val.get("text", ""))
+            anchors[key] = _coerce_to_text(val.get("anchor", ""))
             if val.get("date"):
-                dates[key] = val["date"]
+                dates[key] = _coerce_to_text(val["date"])
             if val.get("section"):
-                sections[key] = val["section"]
+                sections[key] = _coerce_to_text(val["section"])
         else:
-            field_data[key] = val if val else ""
+            field_data[key] = _coerce_to_text(val)
             anchors[key] = ""
     return field_data, anchors, dates, sections
 
@@ -1349,9 +1537,9 @@ def _interpret_batch(
         if key not in batch:
             continue
         if isinstance(val, dict):
-            result[key] = val.get("interpretation", "") or val.get("text", "")
+            result[key] = _coerce_to_text(val.get("interpretation", "") or val.get("text", ""))
         else:
-            result[key] = val or ""
+            result[key] = _coerce_to_text(val)
     return result
 
 
@@ -1761,6 +1949,7 @@ Return a JSON object mapping field names to extracted text. No markdown."""
     norm_source = _normalize_text(source_text)
 
     for field_name, value in retried.items():
+        value = _coerce_to_text(value)
         if not value or value.strip().lower() in ('not found', 'not found.', 'none', 'none.', ''):
             continue
 

@@ -26,8 +26,22 @@ else:
     sys.path.insert(0, os.path.dirname(BASE_DIR))
 
 
-def find_free_port(start=8083, end=8099):
-    """Find a free port in the given range."""
+def find_free_port(start=8092, end=8110):
+    """
+    Find a free port in the given range. Starts at 8092 specifically -
+    SJ_Handoff_Documentation/SJ_BUILD_GUIDE.md and SJ_QUICK_START.md both
+    document SJ's reverse proxy as routing to "LC's webapp (port 8092 by
+    default)": https://seedjura.com/legal-companion/* -> http://127.0.0.1:8092.
+    In the common case (8092 free) this binds to exactly that port, so a
+    fixed reverse-proxy rule on SJ's side keeps working without
+    coordinating a port number by hand. Still falls back to the next free
+    port for ordinary local/dev use (e.g. running two instances, or 8092
+    legitimately in use by something else) - but for the actual
+    SJ-hosted, reverse-proxied deployment, that fallback happening
+    unnoticed would silently break the proxy (connection refused, no
+    error pointing at "wrong port") - confirm the real deployment is
+    landing on 8092, not a fallback, before relying on it in production.
+    """
     for port in range(start, end):
         try:
             s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
