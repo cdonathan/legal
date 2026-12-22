@@ -45,18 +45,31 @@ from lease_summary_tool import (
 # ---------------------------------------------------------------------------
 # AWS Bedrock client (replaces the OpenAI client this pipeline used to call).
 #
-# Using Claude Sonnet 4.5 via the Bedrock Converse API. Nova Lite v1 was
+# Using Claude Sonnet 4.6 via the Bedrock Converse API. Nova Lite v1 was
 # evaluated as a cheaper alternative (while Claude Haiku 5.5's model-access
 # request was pending) but showed real accuracy regressions on real lease
 # documents (property name/address contamination, wrong section citations,
 # truncated extraction text) - not acceptable for summary quality, so we're
-# back on Sonnet. Sonnet 5.5 would be cheaper and benchmarks better than 4.5,
-# but this account doesn't have on-demand quota for it yet (request pending)
-# - revisit BEDROCK_MODEL_ID once that's approved. Haiku can similarly be
-# revisited once its Bedrock console access is approved. Swapping models
-# later is a one-line change to BEDROCK_MODEL_ID - every call site below
-# goes through get_openai_client()/AI_MODEL exactly as it did for OpenAI,
-# so nothing else in this file needs to change to try a different model.
+# on Sonnet.
+#
+# Moved off Sonnet 4.5 (was "us.anthropic.claude-sonnet-4-5-20250929-v1:0")
+# on 2026-12-20: Bedrock started returning ResourceNotFoundException
+# ("marked by provider as Legacy and you have not been actively using the
+# model in the last 30 days") - confirmed live (5/5 failures via a direct,
+# isolated probe call, outside any retry logic) and via
+# `aws bedrock list-foundation-models`, which lists it as
+# modelLifecycle.status == "LEGACY". Sonnet 5.5 and plain Sonnet 5 would
+# both be preferable (cheaper, benchmark better) but neither is actually
+# usable yet - both returned AccessDeniedException ("not available for
+# this account... contact AWS Sales") on a live probe call despite showing
+# as ACTIVE in the model catalog; this account's model-access request for
+# them is still pending, same as Haiku 5.5 below. Sonnet 4.6 was the one
+# model confirmed to actually work (live probe success) that's also not
+# flagged LEGACY, so that's what's live now. Revisit BEDROCK_MODEL_ID once
+# access to 5.5 (or Haiku 5.5) is actually approved - swapping models is a
+# one-line change here; every call site below goes through
+# get_openai_client()/AI_MODEL exactly as it did for OpenAI, so nothing
+# else in this file needs to change to try a different model.
 #
 # get_openai_client/AI_MODEL are kept as the names every existing call site
 # already uses (aliased to the Bedrock equivalents below) specifically so
@@ -68,8 +81,21 @@ import boto3
 from botocore.config import Config as _BotoConfig
 
 BEDROCK_REGION = "us-east-1"
-BEDROCK_MODEL_ID = "us.anthropic.claude-sonnet-4-5-20250929-v1:0"
+BEDROCK_MODEL_ID = "us.anthropic.claude-sonnet-4-6"
 AI_MODEL = BEDROCK_MODEL_ID
+
+# Reasoning model for the interpretation pass (interpret_fields/_interpret_batch)
+# ONLY - every other call site in this file still uses AI_MODEL above for
+# reading/extraction. Amazon Ergo 1.0 (amazon.ergo-1.0, released
+# 2026-12-01) is a reasoning model - confirmed live: it returns a
+# "redactedContent" reasoning block (Amazon deliberately encrypts/hides the
+# actual chain-of-thought) PLUS a separate plain "text" content block with
+# the real answer, and it rejects the `temperature` inferenceConfig field
+# outright (ValidationException) - both handled generically in
+# _call_openai_with_retry below, not hardcoded to this specific model, so
+# a future reasoning-model swap here doesn't need code changes beyond this
+# one constant, same as AI_MODEL above.
+BEDROCK_REASONING_MODEL_ID = "us.amazon.ergo-1.0"
 
 
 def get_bedrock_client():
@@ -328,12 +354,16 @@ def _messages_to_converse(messages):
     return system_blocks, converse_messages
 
 
-def _call_openai_with_retry(client, messages, max_tokens, max_retries=3, timeout=120):
+def _call_openai_with_retry(client, messages, max_tokens, max_retries=3, timeout=120, model_id=None):
     """
     Call AWS Bedrock (Converse API) with retry logic for transient
     failures. Named _call_openai_with_retry (not renamed) because every
     AI-calling function in this file already calls it under this name -
     renaming it would mean touching ~10 call sites for no benefit.
+
+    model_id: defaults to AI_MODEL (the reading/extraction model) when not
+    given. Pass BEDROCK_REASONING_MODEL_ID explicitly for the
+    interpretation pass - see that constant's comment.
 
     Raises AIServiceError with a user-friendly message on permanent failure.
     The raised error's `.kind` distinguishes failure categories so callers
@@ -351,6 +381,7 @@ def _call_openai_with_retry(client, messages, max_tokens, max_retries=3, timeout
     import time
     from botocore.exceptions import ClientError, EndpointConnectionError
 
+    model_id = model_id or AI_MODEL
     system_blocks, converse_messages = _messages_to_converse(messages)
 
     # Permanent, non-retryable error codes - these mean something about the
@@ -370,7 +401,7 @@ def _call_openai_with_retry(client, messages, max_tokens, max_retries=3, timeout
     # across all retries and still surface the real error after max_retries.
     _NO_RETRY_CODES = {
         "ResourceNotFoundException": (
-            f"AWS Bedrock model {AI_MODEL} is not available for this "
+            f"AWS Bedrock model {model_id} is not available for this "
             "account/region. Check model access (and, for some Anthropic "
             "models, the use-case-details form) in the Bedrock console.",
             "auth",
@@ -394,30 +425,96 @@ def _call_openai_with_retry(client, messages, max_tokens, max_retries=3, timeout
     # real error, same as before).
     _RETRYABLE_MESSAGE_SNIPPETS = ("marked by provider as legacy",)
 
-    # Nova Lite v1 had a hard 10,000-token output ceiling (confirmed by
-    # testing - it rejected anything above that with ValidationException).
-    # Claude Sonnet 4.5 accepts the full 16384 this pipeline's call sites
-    # were tuned against (confirmed via live test), so no clamp needed here
-    # - leaving this as a no-op min() in case a future model reintroduces a
-    # lower ceiling; max_tokens itself is never above 16384 at any call site.
-    max_tokens = min(max_tokens, 16384)
+    # Per-model token ceilings - NOT one global number. Nova Lite v1 had a
+    # hard 10,000-token OUTPUT ceiling (confirmed by testing - rejected
+    # anything above that with ValidationException). Claude Sonnet
+    # 4.5/4.6's practical output ceiling for this pipeline's call sites is
+    # 16384 (confirmed via live test). Amazon Ergo 1.0 (a reasoning model)
+    # is configured for up to 128,000 output tokens (covering BOTH its
+    # hidden reasoning and the final answer - clamping it to Sonnet's
+    # 16384 number silently starved it on any batch large/messy enough
+    # that reasoning overhead ate into the visible-answer budget, which is
+    # exactly what caused real truncated/dropped interpretations on a live
+    # test against a heavily OCR-garbled source document) and up to
+    # 500,000 input tokens (per a real-document check this session: ~786
+    # tokens/page average on real lease text, so 500K covers roughly
+    # 600+ pages - enough for a heavily-amended lease). Unknown models
+    # fall back to Sonnet's 16384 output ceiling with no input ceiling
+    # enforced here (Bedrock itself will reject an oversized request), as
+    # a conservative default, not a signal those numbers are universal.
+    _MODEL_LIMITS = {
+        BEDROCK_REASONING_MODEL_ID: {"max_output_tokens": 128000, "max_input_tokens": 500000},
+    }
+    model_limits = _MODEL_LIMITS.get(model_id, {})
+    max_tokens = min(max_tokens, model_limits.get("max_output_tokens", 16384))
+
+    input_ceiling = model_limits.get("max_input_tokens")
+    if input_ceiling:
+        # Cheap ~4-chars/token estimate (same approximation used to size
+        # this ceiling in the first place) - a pre-flight safety guard,
+        # not an exact token count. Checked once, before any attempt,
+        # since retrying an oversized request won't make it smaller.
+        approx_input_tokens = sum(len(b.get("text", "")) for b in system_blocks) // 4
+        approx_input_tokens += sum(
+            len(c.get("text", "")) for m in converse_messages for c in m["content"]
+        ) // 4
+        if approx_input_tokens > input_ceiling:
+            raise _make_ai_error(
+                f"Input to {model_id} is too large (~{approx_input_tokens} estimated "
+                f"tokens exceeds its configured {input_ceiling}-token ceiling) - this "
+                "document/batch needs to be split up further before this model can "
+                "process it.",
+                "", kind="transient",
+            )
+    # Mutable - some models (confirmed: Amazon Ergo 1.0) reject the
+    # `temperature` field outright. Started with it since every model this
+    # pipeline has used before Ergo accepts it; stripped below on the
+    # specific ValidationException that means "this model doesn't support
+    # it", not hardcoded to Ergo by name so a future model with the same
+    # restriction doesn't need a code change here.
+    inference_config = {"maxTokens": max_tokens, "temperature": 0.1}
 
     last_error = None
     timeout_count = 0
     for attempt in range(max_retries):
         try:
             response = client.converse(
-                modelId=AI_MODEL,
+                modelId=model_id,
                 messages=converse_messages,
                 system=system_blocks,
-                inferenceConfig={"maxTokens": max_tokens, "temperature": 0.1},
+                inferenceConfig=inference_config,
             )
-            text = response["output"]["message"]["content"][0]["text"]
+            # A reasoning model's response can include a reasoningContent
+            # block (Amazon Ergo 1.0's is a "redactedContent" blob - its
+            # actual chain-of-thought is deliberately encrypted/hidden, not
+            # something this pipeline could use even if it tried) ALONGSIDE
+            # the real answer's plain text block - confirmed live. The real
+            # answer isn't reliably at content[0], so find every block that
+            # actually has a "text" key rather than assuming position.
+            content_blocks = response["output"]["message"]["content"]
+            text_blocks = [b["text"] for b in content_blocks if isinstance(b, dict) and "text" in b]
+            if not text_blocks:
+                raise _make_ai_error(
+                    f"AWS Bedrock model {model_id} returned no text content "
+                    f"(stopReason={response.get('stopReason')!r}) - if this is a "
+                    "reasoning model, it may have exhausted max_tokens on its "
+                    "internal reasoning before producing an answer; try a "
+                    "higher max_tokens.",
+                    str(response), kind="transient",
+                )
+            text = "\n".join(text_blocks)
             return _BedrockResponseShim(text)
         except ClientError as e:
             last_error = e
             code = e.response.get("Error", {}).get("Code", "")
             aws_message = e.response.get("Error", {}).get("Message", "").lower()
+
+            if "temperature" in aws_message and "temperature" in inference_config:
+                # Confirmed live message: "This model doesn't support the
+                # temperature field. Remove temperature and try again."
+                inference_config = {k: v for k, v in inference_config.items() if k != "temperature"}
+                print(f"  Model {model_id} rejected 'temperature' - retrying without it...")
+                continue
 
             is_soft_throttle = any(s in aws_message for s in _RETRYABLE_MESSAGE_SNIPPETS)
             if code in _NO_RETRY_CODES and not is_soft_throttle:
@@ -1518,7 +1615,19 @@ def _interpret_batch(
             )},
             {"role": "user", "content": prompt},
         ],
-        max_tokens=4000,
+        # Reasoning model (Amazon Ergo 1.0) - see BEDROCK_REASONING_MODEL_ID's
+        # comment. Request its full configured output ceiling (128000, see
+        # _MODEL_LIMITS in _call_openai_with_retry) rather than guessing a
+        # smaller number - an earlier guess of 12000, calibrated only
+        # against short synthetic field values, silently truncated roughly
+        # half the fields in a real 30-field batch against a heavily
+        # OCR-garbled source document, because the reasoning model's
+        # hidden reasoning overhead on messy/long real input ate the
+        # budget before the final JSON answer finished. Requesting the
+        # full ceiling costs nothing extra when the model finishes early
+        # (stopReason=end_turn) - it's a ceiling, not a target.
+        max_tokens=128000,
+        model_id=BEDROCK_REASONING_MODEL_ID,
     )
 
     raw = response.choices[0].message.content.strip()

@@ -25,6 +25,7 @@ that Azure AD issued, not us.
 
 import os
 import time
+import random
 import base64
 import threading
 from typing import List, Optional
@@ -44,6 +45,67 @@ _SUPPORTED_EXT = {".pdf", ".docx", ".doc", ".txt"}
 
 class GraphAuthError(RuntimeError):
     """Raised when Graph token acquisition or any Graph API call fails."""
+
+
+# =============================================================================
+# RETRY/BACKOFF - Graph throttling (429) and transient server errors
+# =============================================================================
+# A property-level launch can make dozens of Graph calls in quick
+# succession (list every tenant subfolder, then recursively list +
+# download every tenant's own documents - see legal_companion.py's
+# collect_documents/_download_to_sources). Before this, a single 429
+# from Graph on ANY of those calls failed that tenant's job outright with
+# no retry at all. Every Graph call in this module now goes through
+# _request_with_retry instead of a bare httpx call.
+_MAX_RETRIES = 5
+_BASE_BACKOFF_SEC = 1.0
+_MAX_BACKOFF_SEC = 30.0
+_RETRYABLE_STATUS = {429, 500, 502, 503, 504}
+
+
+def _sleep_before_retry(attempt: int, retry_after_header: Optional[str]) -> None:
+    """Graph's own throttling guidance: honor `Retry-After` (seconds) when
+    present. Otherwise exponential backoff from _BASE_BACKOFF_SEC, capped
+    at _MAX_BACKOFF_SEC, with a little jitter so multiple tenants being
+    retried at once (common right after a shared rate limit trips) don't
+    all retry in lockstep."""
+    if retry_after_header:
+        try:
+            wait = float(retry_after_header)
+        except ValueError:
+            wait = _BASE_BACKOFF_SEC * (2 ** attempt)
+    else:
+        wait = _BASE_BACKOFF_SEC * (2 ** attempt)
+    time.sleep(min(wait, _MAX_BACKOFF_SEC) + random.uniform(0, 0.25))
+
+
+def _request_with_retry(method: str, url: str, **kwargs) -> httpx.Response:
+    """
+    Drop-in replacement for a bare httpx.request/get call against Graph
+    (or the token endpoint), with retry/backoff for throttling (429) and
+    transient server errors (5xx), plus brief transport-level hiccups
+    (connection reset, timeout). Gives up after _MAX_RETRIES retries and
+    returns the last response as-is (even if still a failing status) so
+    every existing caller's own `if resp.status_code != 200: raise
+    GraphAuthError(...)` keeps working completely unchanged - it just
+    fires less often now.
+    """
+    attempt = 0
+    while True:
+        try:
+            resp = httpx.request(method, url, **kwargs)
+        except httpx.TransportError:
+            if attempt >= _MAX_RETRIES:
+                raise
+            _sleep_before_retry(attempt, None)
+            attempt += 1
+            continue
+
+        if resp.status_code not in _RETRYABLE_STATUS or attempt >= _MAX_RETRIES:
+            return resp
+
+        _sleep_before_retry(attempt, resp.headers.get("Retry-After"))
+        attempt += 1
 
 
 def _load_required_secret(env_var: str, filename: str, label: str) -> str:
@@ -84,7 +146,8 @@ def _get_access_token() -> str:
         client_secret = _load_required_secret("LC_GRAPH_CLIENT_SECRET", "lc_graph_client_secret.txt", "Graph client secret")
 
         token_url = f"https://login.microsoftonline.com/{tenant_id}/oauth2/v2.0/token"
-        resp = httpx.post(
+        resp = _request_with_retry(
+            "POST",
             token_url,
             data={
                 "client_id": client_id,
@@ -118,7 +181,7 @@ def resolve_share_link(share_url: str) -> dict:
     """Resolve a SharePoint/OneDrive sharing URL to its driveItem (id, name,
     parentReference.driveId, folder.childCount if it's a folder, etc.)."""
     encoded = _encode_share_url(share_url)
-    resp = httpx.get(f"{_GRAPH_BASE}/shares/{encoded}/driveItem", headers=_headers(), timeout=30.0)
+    resp = _request_with_retry("GET", f"{_GRAPH_BASE}/shares/{encoded}/driveItem", headers=_headers(), timeout=30.0)
     if resp.status_code != 200:
         raise GraphAuthError(f"Could not resolve shared folder ({resp.status_code}): {resp.text[:300]}")
     return resp.json()
@@ -130,7 +193,7 @@ def list_children(drive_id: str, item_id: str) -> List[dict]:
     url = f"{_GRAPH_BASE}/drives/{drive_id}/items/{item_id}/children?$top=200"
     items: List[dict] = []
     while url:
-        resp = httpx.get(url, headers=_headers(), timeout=30.0)
+        resp = _request_with_retry("GET", url, headers=_headers(), timeout=30.0)
         if resp.status_code != 200:
             raise GraphAuthError(f"Could not list folder contents ({resp.status_code}): {resp.text[:300]}")
         data = resp.json()
@@ -142,7 +205,7 @@ def list_children(drive_id: str, item_id: str) -> List[dict]:
 def download_item_content(drive_id: str, item_id: str) -> bytes:
     """Download a drive item's raw file bytes."""
     url = f"{_GRAPH_BASE}/drives/{drive_id}/items/{item_id}/content"
-    resp = httpx.get(url, headers=_headers(), timeout=120.0, follow_redirects=True)
+    resp = _request_with_retry("GET", url, headers=_headers(), timeout=120.0, follow_redirects=True)
     if resp.status_code != 200:
         raise GraphAuthError(f"Could not download file ({resp.status_code}): {resp.text[:300]}")
     return resp.content

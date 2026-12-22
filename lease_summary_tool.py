@@ -21,6 +21,7 @@ import sys
 import re
 import json
 import copy
+import string
 from typing import Optional, Dict, Tuple
 import argparse
 from datetime import datetime
@@ -178,6 +179,77 @@ def ingest_document(file_path: str) -> str:
     # Post-OCR corrections for common handwriting misreads
     text = _fix_handwritten_dates(text)
     return text
+
+
+# =============================================================================
+# GENERAL TEXT-QUALITY RATING - catches OCR garbling in ordinary body text,
+# not just the handwritten-date pattern _fix_handwritten_dates targets.
+# =============================================================================
+# Confirmed live against a real 2003-era scanned lease (Sheehy, Argon
+# property test set): the PDF's own embedded text layer (baked in by
+# whatever legacy OCR tool first digitized it, decades before this
+# pipeline ever saw the file) is pervasively, consistently mediocre across
+# nearly every page - not a few isolated bad spots. Real examples:
+# "commcn:ially rcac;onabk" (should read "commercially reasonable"),
+# "a11y Event of Det1wlt" (should read "any Event of Default"),
+# "tem1 "Additif!llal Rt:I!!"" (should read "term "Additional Rent""). A
+# fresh Tesseract pass at 300 DPI on the SAME page fixed these almost
+# perfectly - confirming the underlying scan is actually clean and legible
+# to a human eye; the garbling is purely a bad legacy OCR pass, not image
+# quality. _rate_text_quality() is the general-purpose detector that makes
+# "try OCR again" and "flag this for a human" possible for THIS failure
+# mode, not just the narrower handwritten-date one.
+_MIDWORD_PUNCT_RE = re.compile(r"[A-Za-z]{2,}[;:,!@#%^&*]+[A-Za-z]{2,}")
+_DIGIT_LETTER_MIX_RE = re.compile(r"(?=[A-Za-z]*\d)(?=\d*[A-Za-z])[A-Za-z0-9]{3,}")
+_ORDINAL_NUMBER_RE = re.compile(r"^\d+(st|nd|rd|th)$", re.IGNORECASE)
+
+# Below this score, a page is treated as suspect enough to warrant a
+# second-chance re-OCR attempt (see _extract_pdf) and, if it's still below
+# this after the best available attempt, flagged for human review (see
+# app.py's low-OCR-confidence HITL detection). Calibrated against real
+# samples: clean real pages (a newer, cleanly-produced amendment) scored
+# 0.99-1.0; genuinely garbled real pages (the 2003 lease above) scored
+# 0.94-0.99, pervasively, not as rare outliers. 0.98 is deliberately not a
+# precise classifier - it's a practical line that catches most of a
+# known-bad document's pages while leaving a known-clean document alone.
+QUALITY_THRESHOLD = 0.98
+
+# Paired markers wrapping a page's text when it remains below
+# QUALITY_THRESHOLD even after the best available attempt (original vs
+# fresh re-OCR, whichever scored higher) - same inline-marker convention
+# already used for [handwritten...] and [RE-OCR CROSS-CHECK...] elsewhere
+# in this file, so app.py's existing span-overlap HITL-detection pattern
+# generalizes to this case with the same mechanism, not a parallel one.
+LOW_OCR_CONFIDENCE_START = "[LOW-OCR-CONFIDENCE-PAGE-START]"
+LOW_OCR_CONFIDENCE_END = "[LOW-OCR-CONFIDENCE-PAGE-END]"
+
+
+def _rate_text_quality(text: str) -> float:
+    """
+    Cheap, approximate 0.0-1.0 score for how likely a chunk of text is to
+    be garbled OCR output rather than clean text - NOT a precise
+    classifier, a practical heuristic targeting the two garbling
+    signatures actually observed on a real bad scan: punctuation fused
+    into the middle of a word (regex split-the-word-in-half artifacts
+    like "commcn:ially"), and digits fused into the middle of an
+    otherwise-alphabetic word (character-confusion artifacts like
+    "a11y", "Det1wlt") - excluding legitimate ordinals like "1st"/"2nd".
+    1.0 = no suspect words found; lower = a higher fraction of words look
+    OCR-mangled. Returns 1.0 for empty/whitespace-only text (nothing to
+    flag, not "this is high quality").
+    """
+    words = re.findall(r"\S+", text or "")
+    if not words:
+        return 1.0
+    suspect = 0
+    for w in words:
+        if _MIDWORD_PUNCT_RE.search(w):
+            suspect += 1
+            continue
+        core = w.strip(string.punctuation)
+        if core and _DIGIT_LETTER_MIX_RE.search(core) and not _ORDINAL_NUMBER_RE.match(core):
+            suspect += 1
+    return 1.0 - (suspect / len(words))
 
 
 def _fix_handwritten_dates(text: str) -> str:
@@ -365,7 +437,8 @@ def _extract_pdf(file_path: str) -> str:
             )
 
     text_parts = []
-    suspect_pages = []  # page indices whose text contains a garbled/handwritten-looking date
+    handwriting_suspect_pages = []  # garbled/handwritten-looking date specifically
+    quality_suspect_pages = []  # general OCR garbling, any body text
     try:
         for page_num in range(len(doc)):
             page = doc[page_num]
@@ -377,7 +450,16 @@ def _extract_pdf(file_path: str) -> str:
             # baked into the PDF, or a scan) likely garbled a hand-filled
             # date. Flag it for a fresh, targeted OCR re-read below.
             if "[handwritten" in _fix_handwritten_dates(page_text):
-                suspect_pages.append(page_num)
+                handwriting_suspect_pages.append(page_num)
+            elif _rate_text_quality(page_text) < QUALITY_THRESHOLD:
+                # Not a handwritten-date case specifically, but the page's
+                # general body text looks OCR-garbled - see
+                # _rate_text_quality's comment. Handled separately below
+                # (replaced outright if re-OCR is cleaner, not just
+                # appended as a cross-check - unlike a single handwritten
+                # date, there's no reason to keep a worse verbatim version
+                # of ordinary body text around).
+                quality_suspect_pages.append(page_num)
     except Exception as e:
         doc.close()
         raise DocumentIngestError(
@@ -393,8 +475,8 @@ def _extract_pdf(file_path: str) -> str:
     # needed verbatim elsewhere on the page), append the re-OCR reading as a
     # clearly labeled cross-reference so the AI extraction step can use
     # whichever reading is actually legible.
-    if suspect_pages and is_ocr_available():
-        for page_num in suspect_pages:
+    if handwriting_suspect_pages and is_ocr_available():
+        for page_num in handwriting_suspect_pages:
             try:
                 reocr_text = _ocr_single_page(doc, page_num)
             except Exception:
@@ -406,6 +488,40 @@ def _extract_pdf(file_path: str) -> str:
                     f"higher-resolution OCR reading of the SAME page for "
                     f"comparison]:\n{reocr_text.strip()}\n[END RE-OCR CROSS-CHECK]"
                 )
+
+    # General OCR-quality second chance: give the page's embedded text one
+    # more shot via fresh Tesseract OCR, then keep whichever version
+    # actually scores better - not a blind swap. If even the better of the
+    # two is still below QUALITY_THRESHOLD, wrap it in paired markers so
+    # app.py's verification-building step can route any field sourced from
+    # this page to human review, the same way a handwritten-date marker
+    # does today, rather than silently shipping a confident-looking but
+    # possibly-wrong AI interpretation of genuinely garbled source text.
+    if quality_suspect_pages and is_ocr_available():
+        for page_num in quality_suspect_pages:
+            original_text = text_parts[page_num]
+            original_score = _rate_text_quality(original_text)
+            try:
+                reocr_text = _ocr_single_page(doc, page_num)
+            except Exception:
+                reocr_text = ""
+            reocr_score = _rate_text_quality(reocr_text) if reocr_text.strip() else -1.0
+
+            best_text = reocr_text if reocr_score > original_score else original_text
+            best_score = max(original_score, reocr_score)
+            text_parts[page_num] = best_text
+
+            if best_score < QUALITY_THRESHOLD:
+                text_parts[page_num] = (
+                    f"{LOW_OCR_CONFIDENCE_START}\n{best_text}\n{LOW_OCR_CONFIDENCE_END}"
+                )
+    elif quality_suspect_pages:
+        # OCR unavailable - can't attempt a second chance, but still flag
+        # these pages for human review rather than silently trusting them.
+        for page_num in quality_suspect_pages:
+            text_parts[page_num] = (
+                f"{LOW_OCR_CONFIDENCE_START}\n{text_parts[page_num]}\n{LOW_OCR_CONFIDENCE_END}"
+            )
 
     page_count = len(doc)
     doc.close()

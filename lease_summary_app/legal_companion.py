@@ -18,36 +18,36 @@ Files.ReadWrite.All - confirmed working against a real SJ SharePoint
 folder, not just the design doc. This replaces the earlier
 "awaiting_onedrive_integration" stub.
 
-Two launch shapes:
+One launch shape - property-level only
+---------------------------------------
+Per product decision, LC no longer supports a single-named-tenant launch
+("summarize this one lease" via `tenant_names`/`suite_name` fuzzy-matched
+against folder names - the shape v3 §2.1/§3.2 actually documents,
+implemented by graph_client.find_tenant_folder). Every launch now carries
+`property_id` + `folder_id` and means "summarize every tenant in this
+property": if `folder_id`'s top level has a child folder literally named
+"Tenants" containing subfolders, fan out one independent job per
+subfolder, so one slow/stuck tenant can't block the rest of the property.
+The parent job_id (== jti) tracks the set of per-tenant child job_ids; SJ
+polls the parent and gets back one set of deliverables per tenant.
 
-  - Tenant-level ("summarize this lease" - the shape v3 §2.1 actually
-    documents): the JWT carries `tenant_names` (array) and/or
-    `suite_name`. Per v3 §3.2's documented algorithm, recursively
-    fuzzy-match folder names under `folder_id` against those signals
-    (attorney-created folder naming varies and isn't guaranteed to
-    cleanly contain either signal - see graph_client.find_tenant_folder)
-    to find the tenant's own folder, then run the pipeline on everything
-    under it, as a single job keyed by this launch's own jti.
-  - Property-level ("summarize grouped by tenant" - NOT in v3 at all;
-    this is new ground inferred from one real sample launch token
-    (carrying `property_id`, no tenant_names/suite_name) plus the real
-    folder structure it resolved to, not a confirmed SJ contract): if
-    `folder_id`'s top level has a child folder literally named "Tenants"
-    containing subfolders, fan out one independent job per subfolder, so
-    one slow/stuck tenant can't block the rest of the property. The
-    parent job_id (== jti) tracks the set of per-tenant child job_ids;
-    SJ polls the parent and gets back one set of deliverables per
-    tenant. Confirm this generalizes before relying on it broadly - it's
-    based on what one real property's folder happened to look like.
+This is NOT in SJ_BUILD_GUIDE.md v3 at all - v3 only documents the
+single-tenant shape above, which this module no longer uses. The
+`Tenants/` convention itself is still new ground, inferred from one real
+sample property's folder structure, not a confirmed SJ contract - if a
+property's root folder has no such child, resolution fails loudly
+(reporting the real top-level folder names) rather than guessing.
+graph_client.find_tenant_folder is kept but currently unused by this
+module - it implemented the retired tenant-matching step, not the
+discovery of which subfolders under `Tenants/` are real tenants (that
+part doesn't need fuzzy name-matching at all: every subfolder found
+there simply IS a tenant, whatever it's named).
 
-Known gap (not addressed by this module): v3 §3.2 step 4 says an
-ambiguous/failed folder match becomes a human-review item "fully
-self-contained inside LC's embedded UI" - that UI doesn't exist yet, nor
-does one for the pipeline's own pre-existing handwriting-verification
-pause. Both cases currently fail the job outright (folder-match
-ambiguity) or silently proceed with fields flagged "NEEDS VERIFICATION"
-once a timeout elapses (handwriting), rather than truly pausing for a
-human the way v3 describes.
+Known gap (not addressed by this module): the pipeline's own
+pre-existing handwriting-verification pause's embedded HITL now exists
+(see legal_companion.html / /legal-companion/ui-status/{job_id}) but a
+property whose root has no `Tenants/` folder still just fails the whole
+launch rather than offering any human review of the real folder list.
 
 job_id == jti
 -------------
@@ -72,13 +72,69 @@ import time
 import uuid
 import secrets
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from typing import Optional
 
 import jwt as pyjwt
 from fastapi import APIRouter, Header, HTTPException, Query
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 
 import graph_client
+
+
+# =============================================================================
+# PROPERTY FAN-OUT CONCURRENCY CAP
+# =============================================================================
+# Product decision: don't run every tenant in a property at once. A
+# 137-tenant property previously fired off 137 raw threads simultaneously,
+# all hitting Microsoft Graph and Bedrock at the same time (Graph throttles
+# under load, and each tenant's own pipeline can itself open up to 4 more
+# concurrent Bedrock calls internally - see engine.py's own
+# ThreadPoolExecutor(max_workers=4) batch-extraction/interpretation steps -
+# so "N tenants at once" is worst-case N*4 concurrent Bedrock calls, not N).
+# A reasonable, bounded amount of concurrency plus an honest "this takes
+# time" expectation surfaced in the UI is the chosen trade-off over either
+# unbounded parallelism or processing one tenant at a time.
+#
+# A single, process-wide, persistent pool (not one per launch) so the cap
+# protects Graph/Bedrock as resources shared across every simultaneous
+# property launch, not just within one. Submission is non-blocking
+# regardless of how full the pool is, preserving the existing
+# fire-and-forget orchestrator-thread behavior.
+_PROPERTY_FANOUT_CONCURRENCY = int(os.environ.get("LC_PROPERTY_FANOUT_CONCURRENCY", "5"))
+_tenant_pool = ThreadPoolExecutor(
+    max_workers=_PROPERTY_FANOUT_CONCURRENCY, thread_name_prefix="lc-tenant"
+)
+
+
+def _run_queued_tenant_job(job_id: str, job_dir: str, drive_id: str, item_id: str,
+                            preparer: str, purpose: str, agreement_type: str):
+    """
+    Pool worker: flips a tenant job from "queued" (sitting behind the
+    concurrency cap, nothing started yet) to "processing" the instant it
+    actually gets a pool slot, and records started_at/finished_at
+    wall-clock timestamps around the real work - purely for the "roughly
+    how much longer" estimate /legal-companion/ui-status/{job_id} reports
+    for the property-overview UI; doesn't touch the pipeline itself.
+    """
+    from app import _save_meta, _load_meta  # noqa: PLC0415
+
+    meta = _load_meta(job_dir) or {}
+    meta["status"] = "processing"
+    meta["started_at"] = time.time()
+    _save_meta(job_dir, meta)
+    try:
+        _collect_download_and_run(job_id, job_dir, drive_id, item_id, preparer, purpose, agreement_type)
+    finally:
+        # Note: if this tenant paused for human verification mid-pipeline,
+        # that wait time is included here too (the blocking wait lives
+        # inside _collect_download_and_run's own call chain) - the
+        # resulting per-tenant "duration" can overstate pure processing
+        # time when a human took a while to respond. Acceptable for a
+        # rough estimate; not worth the complexity of excluding it.
+        meta2 = _load_meta(job_dir) or {}
+        meta2["finished_at"] = time.time()
+        _save_meta(job_dir, meta2)
 
 
 # =============================================================================
@@ -312,13 +368,15 @@ def _collect_download_and_run(job_id: str, job_dir: str, drive_id: str, item_id:
 # LAUNCH - JWT verification, folder resolution, job fan-out
 # =============================================================================
 
-@router.get("/legal-companion/launch", response_class=HTMLResponse)
+@router.get("/legal-companion/launch")
 def legal_companion_launch(token: str = Query(...)):
     """
     SJ_BUILD_GUIDE.md §2.2 - verifies the launch JWT SJ's backend minted
     and redirected the user's browser to, then creates a job keyed by the
-    token's own `jti` (see module docstring for why) and kicks off real
-    document processing in the background.
+    token's own `jti` (see module docstring for why), kicks off real
+    document processing in the background, and redirects the browser into
+    the embedded progress/HITL/report UI (legal_companion.html) for that
+    job_id.
     """
     try:
         claims = pyjwt.decode(
@@ -338,16 +396,12 @@ def legal_companion_launch(token: str = Query(...)):
     except pyjwt.InvalidTokenError as e:
         raise HTTPException(401, f"Invalid launch token: {e}")
 
-    # Required claims per SJ_BUILD_GUIDE.md v3 §2.1: sub/folder_id/jti/exp.
-    # v3 itself says tenant_names/suite_name/return_url are "required for
-    # this flow to work correctly" but explicitly notes LC's verifier does
-    # NOT hard-reject a token missing them - this module follows that. A
-    # real property-level launch token (carrying property_id, no
-    # tenant_names/suite_name at all) confirmed that's the right call:
-    # which of {tenant-level, property-level} a launch is gets decided
-    # below from the REAL FOLDER STRUCTURE once resolved, not from which
-    # optional claims happen to be set.
-    required = ["sub", "folder_id", "jti"]
+    # Required claims: sub/folder_id/jti/exp, plus property_id now that
+    # every launch is property-level (per product decision - see module
+    # docstring). tenant_names/suite_name are no longer part of the
+    # contract at all; if a stray token still carries them, they're
+    # simply ignored below rather than rejected.
+    required = ["sub", "folder_id", "jti", "property_id"]
     missing = [c for c in required if not claims.get(c)]
     if missing:
         raise HTTPException(400, f"Launch token missing required claim(s): {', '.join(missing)}")
@@ -378,18 +432,13 @@ def legal_companion_launch(token: str = Query(...)):
         "sub": claims["sub"],
         "folder_id": claims["folder_id"],
         "return_url": claims.get("return_url"),
-        "property_id": claims.get("property_id"),
-        "tenant_names": claims.get("tenant_names"),
-        "suite_name": claims.get("suite_name"),
+        "property_id": claims["property_id"],
         "agreement_type": claims.get("agreement_type", "lease"),
     }
 
     job_meta = {
         "job_id": job_id,
-        "mode": "legal_companion",  # becomes legal_companion_tenant or
-                                     # legal_companion_property once the
-                                     # background resolution below figures
-                                     # out which this launch actually is
+        "mode": "legal_companion_property",
         "status": "processing",
         "created_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
         "phases": {"launch": "done (token verified)", "resolve_folder": "pending"},
@@ -405,63 +454,33 @@ def legal_companion_launch(token: str = Query(...)):
     )
     thread.start()
 
-    tenant_label = ", ".join(sj_claims.get("tenant_names") or []) or None
-    label = (
-        (tenant_label and sj_claims.get("suite_name") and f"{tenant_label} ({sj_claims['suite_name']})")
-        or tenant_label
-        or sj_claims.get("suite_name")
-        or (sj_claims.get("property_id") and f"property {sj_claims['property_id']}")
-        or sj_claims["folder_id"]
-    )
-    html = f"""
-    <html><head><title>Legal Companion - Processing started</title>
-    <style>body{{font-family:sans-serif;max-width:640px;margin:60px auto;color:#0F172A}}
-    code{{background:#F1F5F9;padding:2px 6px;border-radius:4px;word-break:break-all}}
-    .ok{{color:#059669;font-weight:600}}</style></head><body>
-    <h2><span class="ok">&#10003;</span> Launch token verified - processing started</h2>
-    <p>job_id (= jti): <code>{job_id}</code></p>
-    <p>SJ user: <code>{claims['sub']}</code></p>
-    <p>Scope: <code>{label}</code></p>
-    <p>Agreement type: {sj_claims['agreement_type']}</p>
-    <hr>
-    <p><em>Pulling documents from SharePoint and summarizing now. SJ polls
-    GET /api/v1/jobs/{job_id}/deliverables for completion - this page is
-    just a confirmation, nothing further happens here.</em></p>
-    </body></html>
-    """
-    return HTMLResponse(content=html)
+    # Hand the browser off to the embedded progress/HITL/report UI
+    # (legal_companion.html, served statically) rather than dead-ending on
+    # a static confirmation page. That page polls GET
+    # /legal-companion/ui-status/{job_id} to render progress, the human
+    # verification form, and - once complete - the download buttons and
+    # the "Return to SeedJura" link (built from sj_claims["return_url"]
+    # recorded above). SJ's own polling of
+    # GET /api/v1/jobs/{job_id}/deliverables is unaffected by this - that
+    # contract doesn't involve this browser at all.
+    return RedirectResponse(url=f"/legal_companion.html?job={job_id}", status_code=302)
 
 
 def _run_legal_companion_resolution(job_id: str, job_dir: str, sj_claims: dict):
     """
     Background-thread entry point kicked off by legal_companion_launch().
 
-    Two launch shapes, told apart by what's actually in the claims, per
-    SJ_BUILD_GUIDE.md v3 (C:\\seedJura\\SJ_Handoff_Documentation -
-    this is the current, authoritative spec; an earlier draft this
-    module was built against assumed `folder_id` pointed straight at a
-    folder containing files, which v3 explicitly says doesn't hold):
-
-      - tenant_names and/or suite_name present (the officially specified
-        "summarize this lease" launch): §3.2's documented algorithm -
-        recursively fuzzy-match folder names under folder_id against
-        those signals (attorney folder-naming conventions vary and
-        aren't guaranteed to cleanly contain either signal), find the
-        tenant's folder, then run the pipeline on everything under it.
-      - neither present (a property-level "summarize grouped by tenant"
-        launch - NOT in SJ_BUILD_GUIDE.md v3 at all; this is new ground
-        inferred from one real sample token plus the real folder
-        structure it resolved to, not a confirmed SJ contract): if
-        folder_id's top level has a child folder literally named
-        "Tenants", fan out one job per subfolder under it. This
-        convention is specific to what one real property's folder
-        happened to look like - confirm with SJ before relying on it
-        generalizing to every property.
-
-    Either way, if neither signals nor a literal "Tenants" folder lead
-    anywhere, falls back to treating the whole resolved folder as one
-    tenant's document set directly (handles folder_id already pointing
-    straight at a tenant's own folder).
+    Property-level only (per product decision - see module docstring):
+    folder_id's top level must have a child folder literally named
+    "Tenants" containing one subfolder per tenant; fan out one
+    independent job per subfolder under it. This convention is specific
+    to what one real property's folder happened to look like - not a
+    confirmed SJ contract yet - so if no such folder is found, this fails
+    LOUDLY with the real top-level folder names rather than guessing (an
+    earlier version of this code silently treated the whole property as
+    a single tenant's document set in that case, which would have fed
+    every tenant's lease to the AI as if they were one document - that
+    fallback has been removed).
     """
     from app import _save_meta, _load_meta, WORK_DIR  # noqa: PLC0415
 
@@ -499,77 +518,39 @@ def _run_legal_companion_resolution(job_id: str, job_dir: str, sj_claims: dict):
 
     meta = _load_meta(job_dir) or {}
     meta.setdefault("phases", {})["resolve_folder"] = "done"
+    meta["mode"] = "legal_companion_property"
+    _save_meta(job_dir, meta)
     agreement_type = sj_claims.get("agreement_type", "lease")
     sj_user = sj_claims.get("sub", "")
-    tenant_names = sj_claims.get("tenant_names")
-    suite_name = sj_claims.get("suite_name")
-
-    if tenant_names or suite_name:
-        # ---- Tenant-level, per SJ_BUILD_GUIDE.md v3 §3.2 ----
-        meta["mode"] = "legal_companion_tenant"
-        _save_meta(job_dir, meta)
-
-        # Search within the Tenants/ folder specifically when it exists
-        # (smaller, more reliable search space, and only the DIRECT
-        # children need scoring - the tenant's own subfolder name is the
-        # match target, so max_depth=0 avoids recursing into every one
-        # of potentially 100+ tenant folders just to compare names, which
-        # is what made this take unworkably long the first time around).
-        # Otherwise fall back to the full recursive search the spec
-        # describes, since v3 is explicit that folder structures vary by
-        # attorney and a "Tenants" convention can't be assumed.
-        if tenants_folder:
-            search_root_id, search_depth = tenants_folder["id"], 0
-        else:
-            search_root_id, search_depth = root_id, 6
-        result = graph_client.find_tenant_folder(drive_id, search_root_id, tenant_names, suite_name, max_depth=search_depth)
-
-        best, best_score, candidates = result["best"], result["best_score"], result["candidates"]
-        runner_up_score = candidates[1][0] if len(candidates) > 1 else -1
-        if best is None or best_score < 70 or (best_score - runner_up_score) < 5:
-            # Ambiguous or no confident match. SJ_BUILD_GUIDE.md v3 §3.2
-            # step 4 says this becomes a human-review item inside LC's
-            # own embedded UI - that UI doesn't exist yet (see module
-            # docstring), so this fails loudly with the candidate list
-            # rather than guessing wrong or hanging forever.
-            top = [{"name": c[1].get("name"), "score": c[0]} for c in candidates[:5]]
-            _fail(
-                f"Could not confidently match tenant_names={tenant_names!r} "
-                f"suite_name={suite_name!r} to a folder (best_score={best_score}). "
-                f"Top candidates: {top}. This would be a human-review prompt in "
-                f"LC's embedded UI once that's built; for now it's a hard failure."
-            )
-            return
-
-        label = (tenant_names or [None])[0] or suite_name or best.get("name") or "tenant"
-        purpose = f"Legal Companion handoff - tenant: {label}"
-        _collect_download_and_run(job_id, job_dir, drive_id, best["id"], sj_user, purpose, agreement_type)
-        return
 
     if tenants_folder is None:
-        # ---- No tenant signals AND no Tenants/ convention: fall back to
-        # treating the whole resolved folder as one tenant's docs ----
-        meta["mode"] = "legal_companion_tenant"
-        _save_meta(job_dir, meta)
-
-        label = root_item.get("name") or "tenant"
-        purpose = f"Legal Companion handoff - tenant: {label}"
-        _collect_download_and_run(job_id, job_dir, drive_id, root_id, sj_user, purpose, agreement_type)
+        # No literal "Tenants" child under the property root - fail
+        # loudly with the real folder list rather than guessing or
+        # silently mis-grouping every tenant's documents as one lease.
+        top_names = [c.get("name") for c in top_children if "folder" in c]
+        _fail(
+            f"Property root folder has no child folder literally named "
+            f"'Tenants' - cannot find per-tenant subfolders. Top-level "
+            f"folders found: {top_names}. The 'Tenants/' convention is "
+            f"confirmed for one real property only - this property's "
+            f"structure needs to be reconciled with SJ before this can "
+            f"proceed automatically."
+        )
         return
 
-    # ---- Property-level: fan out one job per tenant subfolder ----
+    # ---- Fan out one job per tenant subfolder under Tenants/ ----
     # (unconfirmed-with-SJ convention - see function docstring). The one
     # Graph call below (listing Tenants/'s own children) is cheap and
     # synchronous; everything per-tenant after that (recursively
     # searching that tenant's own folder for documents, downloading them,
-    # running the pipeline) happens in its OWN thread, kicked off
-    # immediately and not waited on here - a property can have well over
-    # a hundred tenant subfolders, and doing all of that serially in this
-    # one orchestrator thread (the first version of this code did) meant
-    # the parent job reported zero progress until the entire batch's
-    # worth of Graph listing calls and downloads had all finished.
-    meta["mode"] = "legal_companion_property"
-    _save_meta(job_dir, meta)
+    # running the pipeline) is SUBMITTED to the bounded _tenant_pool (see
+    # top of file) rather than started immediately - only
+    # _PROPERTY_FANOUT_CONCURRENCY tenants actually run at once, the rest
+    # sit queued. Submission itself is still non-blocking and immediate,
+    # so the parent job still reports every tenant's existence right
+    # away (just as "queued" instead of "processing") rather than the
+    # old behavior of reporting zero progress until an entire serial
+    # batch finished.
     try:
         tenant_candidates = graph_client.list_children(drive_id, tenants_folder["id"])
     except Exception as e:
@@ -604,19 +585,27 @@ def _run_legal_companion_resolution(job_id: str, job_dir: str, sj_claims: dict):
             "folder_path": f"{sj_claims['folder_id']} :: Tenants/{name}",
             "preparer": sj_user,
             "purpose": child_purpose,
-            "status": "processing",
+            # Flipped to "processing" by _run_queued_tenant_job the
+            # instant this tenant actually gets a _tenant_pool slot - most
+            # tenants in a large property will sit here for a while.
+            "status": "queued",
             "created_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
             "phases": {},
             "documents": [],
+            # Carried down from the parent launch so legal_companion.html
+            # can render a working "Return to SeedJura" link even if a
+            # user lands on this child job's own URL directly (e.g. a
+            # bookmarked/refreshed tab) rather than via the property
+            # overview screen, which also has the parent's return_url.
+            "return_url": sj_claims.get("return_url"),
         }
         _save_meta(child_job_dir, child_meta)
 
-        thread = threading.Thread(
-            target=_collect_download_and_run,
-            args=(child_job_id, child_job_dir, entry["parentReference"]["driveId"], entry["id"], sj_user, child_purpose, agreement_type),
-            daemon=True,
+        _tenant_pool.submit(
+            _run_queued_tenant_job,
+            child_job_id, child_job_dir, entry["parentReference"]["driveId"], entry["id"],
+            sj_user, child_purpose, agreement_type,
         )
-        thread.start()
 
         tenant_jobs.append({"tenant": name, "job_id": child_job_id})
 
@@ -627,6 +616,117 @@ def _run_legal_companion_resolution(job_id: str, job_dir: str, sj_claims: dict):
         meta["error"] = "No tenant subfolders under Tenants/ produced a processable job"
         meta["error_kind"] = "legal_companion_graph"
     _save_meta(job_dir, meta)
+
+
+# =============================================================================
+# BROWSER-FACING STATUS - polled by legal_companion.html
+# =============================================================================
+# Distinct from the /api/v1/jobs/... endpoints below: those are SJ's
+# BACKEND polling with LC_DELIVERABLES_API_KEY. This one is polled by the
+# END USER'S OWN BROWSER after /legal-companion/launch redirects it here -
+# no service key is required or available to it. Knowledge of the job_id
+# (handed to the browser only via the one-time JWT redirect) is itself
+# the capability, the same trust model /api/status/{job_id} already uses.
+
+def _job_ui_status(job_id: str, meta: dict) -> dict:
+    """Shape a single ordinary job's meta.json (a tenant-level launch, or
+    one tenant's child job inside a property-level fan-out) into what
+    legal_companion.html needs to render progress / HITL / the finished
+    report - a trimmed, stable subset of /api/status/{job_id}'s own
+    (internal, meta.json-shaped) response."""
+    sj_claims = meta.get("sj_claims") or {}
+    return {
+        "kind": "job",
+        "job_id": job_id,
+        "status": meta.get("status", "processing"),
+        "phases": meta.get("phases", {}),
+        "error": meta.get("error"),
+        "error_kind": meta.get("error_kind"),
+        "verification_items": meta.get("verification_items", []),
+        "return_url": sj_claims.get("return_url") or meta.get("return_url"),
+        "tenant_label": meta.get("tenant_label"),
+        "parent_job_id": meta.get("parent_legal_companion_job"),
+    }
+
+
+@router.get("/legal-companion/ui-status/{job_id}")
+def get_ui_status(job_id: str):
+    """
+    Polled by legal_companion.html every ~1.5s. Returns a shape uniform
+    enough for the frontend to branch on `kind` alone:
+
+      - kind == "job": an ordinary single job (tenant-level launch, or one
+        tenant's child job within a property-level fan-out) - phases,
+        status, verification_items, return_url. Same contract whether the
+        job is top-level or a property's child, so the UI can reuse one
+        code path for both.
+      - kind == "property": a property-level parent job - the fan-out's
+        own resolve status plus every known tenant child's own status, so
+        the UI can render one row per tenant without polling N child
+        job_ids itself.
+    """
+    job_id = _safe_job_id(job_id)
+    from app import WORK_DIR, _load_meta  # noqa: PLC0415
+    job_dir = os.path.join(WORK_DIR, job_id)
+    meta = _load_meta(job_dir)
+    if not meta:
+        raise HTTPException(404, "Unknown job_id")
+
+    if meta.get("mode") != "legal_companion_property":
+        return JSONResponse(_job_ui_status(job_id, meta))
+
+    sj_claims = meta.get("sj_claims") or {}
+    tenant_jobs = meta.get("tenant_jobs", [])
+    tenants = []
+    durations = []  # finished_at - started_at, for tenants that have both
+    for tj in tenant_jobs:
+        child_dir = os.path.join(WORK_DIR, tj["job_id"])
+        child_meta = _load_meta(child_dir) or {}
+        child_status = child_meta.get("status", "queued")
+        tenants.append({
+            "tenant": tj["tenant"],
+            "job_id": tj["job_id"],
+            "status": child_status,
+            "needs_verification": child_status == "needs_verification",
+            "error": child_meta.get("error") if child_status == "error" else None,
+        })
+        started_at = child_meta.get("started_at")
+        finished_at = child_meta.get("finished_at")
+        if started_at and finished_at and finished_at >= started_at:
+            durations.append(finished_at - started_at)
+
+    terminal = {"complete", "error"}
+    remaining = sum(1 for t in tenants if t["status"] not in terminal)
+    # Rough, honestly-labeled estimate: average how long finished tenants
+    # actually took, assume the rest run at the same concurrency cap.
+    # Not exact (ignores partially-elapsed in-flight tenants, and a
+    # tenant that paused for human verification inflates its own
+    # duration - see _run_queued_tenant_job) - good enough for "roughly
+    # how much longer", which is the only claim the UI makes.
+    avg_duration = (sum(durations) / len(durations)) if durations else None
+    estimated_seconds_remaining = None
+    if avg_duration and remaining > 0:
+        import math
+        batches_remaining = math.ceil(remaining / _PROPERTY_FANOUT_CONCURRENCY)
+        estimated_seconds_remaining = round(avg_duration * batches_remaining)
+
+    return JSONResponse({
+        "kind": "property",
+        "job_id": job_id,
+        # Only "still working on it" - "failed" is a terminal state the
+        # frontend must show as an error, not spin on forever.
+        "resolving": meta.get("phases", {}).get("resolve_folder") not in ("done", "failed"),
+        "status": meta.get("status"),
+        # Only a resolution-level failure (no tenant job ever started) -
+        # a single tenant's own failure surfaces on its row instead, not
+        # here.
+        "error": meta.get("error") if not tenant_jobs else None,
+        "return_url": sj_claims.get("return_url"),
+        "tenants": tenants,
+        "skipped_entries": meta.get("skipped_entries", []),
+        "concurrency_limit": _PROPERTY_FANOUT_CONCURRENCY,
+        "estimated_seconds_remaining": estimated_seconds_remaining,
+    })
 
 
 def _require_service_key(x_service_key: Optional[str]):

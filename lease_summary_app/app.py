@@ -49,7 +49,7 @@ from agreement_types import get_type, list_types, detect_agreement_type, discove
 # Also keep backward-compat imports for the pipeline pieces
 from lease_summary_tool import (
     ingest_document, redact_and_capture_pii, find_snippet_screenshot,
-    build_source_locations,
+    build_source_locations, LOW_OCR_CONFIDENCE_START, LOW_OCR_CONFIDENCE_END,
 )
 from field_variants import needs_verification, is_none_value, doc_type_label
 
@@ -2307,6 +2307,31 @@ def _safe_field_filename(field_name: str) -> str:
 
 
 _HANDWRITTEN_MARKER_RE = re.compile(r'\[handwritten[^\]]*\]', re.IGNORECASE)
+# Paired markers (see lease_summary_tool.py's LOW_OCR_CONFIDENCE_START/END) -
+# unlike the single self-contained [handwritten...] marker, these wrap an
+# entire page's worth of text, so detection below pairs up START/END in
+# document order and treats everything between them as one flagged span.
+_LOW_OCR_START_RE = re.compile(re.escape(LOW_OCR_CONFIDENCE_START))
+_LOW_OCR_END_RE = re.compile(re.escape(LOW_OCR_CONFIDENCE_END))
+
+
+def _find_low_ocr_confidence_spans(raw_text: str) -> list:
+    """
+    Pair up LOW_OCR_CONFIDENCE_START/END markers in document order into
+    (start, end) character spans covering everything between them - each
+    span is a whole page lease_summary_tool.py's _extract_pdf flagged as
+    still garbled even after its own second-chance re-OCR attempt.
+    Mismatched/unpaired markers (shouldn't happen - they're only ever
+    emitted in matched pairs - but a malformed doc is not worth crashing
+    over) are ignored rather than raising.
+    """
+    starts = [m.start() for m in _LOW_OCR_START_RE.finditer(raw_text or "")]
+    ends = [m.start() for m in _LOW_OCR_END_RE.finditer(raw_text or "")]
+    spans = []
+    for s, e in zip(starts, ends):
+        if e > s:
+            spans.append((s, e))
+    return spans
 
 
 def _detect_handwriting_touched_fields(
@@ -2320,34 +2345,42 @@ def _detect_handwriting_touched_fields(
     unresolved handwriting/uncertainty marker (needs_verification), or (b)
     was extracted from a source span that directly OVERLAPS (or is
     immediately adjacent to, within `window` chars) a "[handwritten...]"
-    marker, even though the AI DID manage to resolve it into a clean-
-    looking value. Both cases get surfaced for human confirmation - the
-    goal is catching every field whose OWN value came from hand-written
-    source text, not just ones the AI failed on, since a confident-looking
-    guess can still be wrong.
+    marker OR a LOW-OCR-CONFIDENCE page span, even though the AI DID
+    manage to resolve it into a clean-looking value. All these cases get
+    surfaced for human confirmation - the goal is catching every field
+    whose OWN value came from hand-written OR generally OCR-garbled
+    source text, not just ones the AI outright failed on, since a
+    confident-looking guess (or a confident-looking AI *interpretation* of
+    garbled raw text) can still be wrong. The low-OCR-confidence case is
+    the general-text-garbling counterpart to the handwritten-date case -
+    same detection mechanism (span overlap against an inline marker),
+    different marker source (lease_summary_tool.py's per-page quality
+    rating instead of the handwritten-date pattern detector).
 
-    `window` is deliberately tiny (a couple characters, not a phrase or
-    sentence) - fields merely appearing in the same sentence as a
-    hand-filled blank (e.g. "a Delaware corporation" a few words before
-    "The date of this Lease is ___") must NOT be flagged just for being
-    nearby. Only a field whose actual extracted span touches the
-    handwritten marker's span should be flagged.
+    `window` is deliberately tiny for the [handwritten...] case (a couple
+    characters, not a phrase or sentence) - fields merely appearing in the
+    same sentence as a hand-filled blank must NOT be flagged just for
+    being nearby. For a LOW-OCR-CONFIDENCE span (an entire page), the same
+    small window is harmless - it only matters at the page's edges, and a
+    field whose span is fully CONTAINED within the page span (the normal
+    case) overlaps regardless of window size.
 
     Returns {field_name: ai_resolved_value}.
     """
     handwritten_spans = [m.span() for m in _HANDWRITTEN_MARKER_RE.finditer(raw_text or "")]
+    suspect_spans = handwritten_spans + _find_low_ocr_confidence_spans(raw_text)
     touched = {}
     for fname, val in field_data.items():
         if needs_verification(val):
             touched[fname] = val
             continue
-        if not handwritten_spans:
+        if not suspect_spans:
             continue
         pos = positions.get(fname)
         if not pos:
             continue
         start, end = pos
-        for hs, he in handwritten_spans:
+        for hs, he in suspect_spans:
             if hs - window <= end and he + window >= start:
                 touched[fname] = val
                 break

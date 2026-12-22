@@ -1,0 +1,797 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Legal Companion</title>
+<script src="vendor/pdfjs/pdf.js"></script>
+<style>
+  :root {
+    --text: #0F172A;
+    --muted: #64748B;
+    --border: #E2E8F0;
+    --bg: #F8FAFC;
+    --card: #FFFFFF;
+    --accent: #2563EB;
+    --accent-dark: #1D4ED8;
+    --ok: #059669;
+    --warn-bg: #FEF3C7;
+    --warn-border: #FDE68A;
+    --warn-text: #92400E;
+    --err-bg: #FEF2F2;
+    --err-border: #FECACA;
+    --err-text: #991B1B;
+  }
+  * { box-sizing: border-box; }
+  body {
+    font-family: -apple-system, Segoe UI, Roboto, sans-serif;
+    background: var(--bg);
+    color: var(--text);
+    margin: 0;
+    padding: 32px 16px 80px;
+  }
+  .wrap { max-width: 860px; margin: 0 auto; }
+  .wrap-wide { max-width: 1400px; margin: 0 auto; }
+  h1 { font-size: 20px; margin: 0 0 4px; }
+  .subtitle { color: var(--muted); font-size: 14px; margin: 0 0 24px; }
+  .card {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 24px;
+    margin-bottom: 16px;
+  }
+  .hidden { display: none !important; }
+  .spinner {
+    width: 16px; height: 16px;
+    border: 2px solid var(--border);
+    border-top-color: var(--accent);
+    border-radius: 50%;
+    display: inline-block;
+    animation: spin 0.8s linear infinite;
+    vertical-align: middle;
+    margin-right: 8px;
+  }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  .phase-list { list-style: none; padding: 0; margin: 16px 0 0; }
+  .phase-list li {
+    padding: 8px 0;
+    border-bottom: 1px solid var(--border);
+    font-size: 14px;
+    display: flex;
+    justify-content: space-between;
+    gap: 12px;
+  }
+  .phase-list li:last-child { border-bottom: none; }
+  .phase-name { color: var(--muted); }
+  .phase-value { font-weight: 500; text-align: right; }
+  .banner {
+    border-radius: 8px;
+    padding: 12px 16px;
+    font-size: 14px;
+    margin-bottom: 16px;
+  }
+  .banner.err { background: var(--err-bg); border: 1px solid var(--err-border); color: var(--err-text); }
+  .banner.warn { background: var(--warn-bg); border: 1px solid var(--warn-border); color: var(--warn-text); }
+  .banner.ok { background: #ECFDF5; border: 1px solid #A7F3D0; color: var(--ok); }
+  button, .btn {
+    font-family: inherit;
+    font-size: 14px;
+    font-weight: 600;
+    border-radius: 8px;
+    padding: 10px 18px;
+    border: 1px solid transparent;
+    cursor: pointer;
+    display: inline-block;
+    text-decoration: none;
+  }
+  .btn-primary { background: var(--accent); color: #fff; }
+  .btn-primary:hover { background: var(--accent-dark); }
+  .btn-secondary { background: #fff; color: var(--text); border-color: var(--border); }
+  .btn-secondary:hover { background: var(--bg); }
+  /* SeedJura brand orange - same value already used for the viewer-icon
+     accent dot in static/index.html, reused here for consistency rather
+     than introducing a new one-off color. */
+  .btn-brand { background: #CE5300; color: #fff; }
+  .btn-brand:hover { background: #B34700; }
+  .btn-row { display: flex; gap: 10px; flex-wrap: wrap; margin-top: 16px; }
+  .verify-item { border: 1px solid var(--border); border-radius: 8px; padding: 16px; margin-bottom: 14px; }
+  .verify-item-header { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; }
+  .verify-item-header .field-name { font-weight: 600; }
+  .verify-item-header .source-file { color: var(--muted); font-size: 12px; margin-left: auto; }
+  .verify-instruction { color: var(--muted); font-size: 13px; margin: 4px 0 10px; }
+  .verify-screenshot { max-width: 100%; border: 1px solid var(--border); border-radius: 6px; margin-bottom: 10px; }
+  .verify-ai-row { display: flex; gap: 10px; align-items: flex-start; background: var(--bg); border-radius: 6px; padding: 10px; margin-bottom: 10px; cursor: pointer; }
+  .verify-ai-row.unresolved { cursor: default; background: var(--warn-bg); }
+  .ai-label { font-size: 12px; color: var(--muted); }
+  .ai-value { font-weight: 500; }
+  .verify-input-row label { display: block; font-size: 13px; color: var(--muted); margin-bottom: 6px; }
+  .verify-input-row input[type=text] {
+    width: 100%; padding: 8px 10px; border: 1px solid var(--border); border-radius: 6px; font-size: 14px;
+  }
+  .verify-skip-note { font-size: 12px; color: var(--muted); margin-top: 4px; }
+  table.report-table { width: 100%; border-collapse: collapse; font-size: 13px; margin-top: 8px; }
+  table.report-table th, table.report-table td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--border); vertical-align: top; }
+  table.report-table th { color: var(--muted); font-weight: 600; font-size: 12px; text-transform: uppercase; }
+  table.report-table tr.group-row td { background: var(--bg); font-weight: 600; color: var(--text); }
+  .tenant-table { width: 100%; border-collapse: collapse; font-size: 14px; margin-top: 8px; }
+  .tenant-table th, .tenant-table td { text-align: left; padding: 10px; border-bottom: 1px solid var(--border); }
+  .badge { display: inline-block; padding: 2px 9px; border-radius: 999px; font-size: 12px; font-weight: 600; }
+  .badge-queued { background: #F1F5F9; color: var(--muted); }
+  .badge-processing { background: #DBEAFE; color: #1D4ED8; }
+  .badge-needs_verification { background: var(--warn-bg); color: var(--warn-text); }
+  .badge-complete { background: #D1FAE5; color: var(--ok); }
+  .badge-error { background: var(--err-bg); color: var(--err-text); }
+  .progress-summary { color: var(--muted); font-size: 13px; margin-top: 4px; }
+
+  /* ============================================================
+     REPORT SCREEN - left table + right document viewer, ported
+     from static/index.html's showReport/buildReportTable - same
+     markup/behavior/colors (teal accent, matching that screen
+     exactly), adapted to this page's job/poll model instead of
+     index.html's currentJobId/showStep globals.
+     ============================================================ */
+  #view-complete.wide { max-width: none; }
+  .report-header { display: flex; align-items: center; justify-content: space-between; margin-bottom: 20px; flex-wrap: wrap; gap: 12px; }
+  .report-header h2 { font-size: 1.1rem; font-weight: 600; }
+  .report-actions { display: flex; gap: 10px; flex-wrap: wrap; }
+
+  .report-split { display: flex; gap: 16px; align-items: flex-start; }
+  .report-left, .report-right {
+    min-width: 0;
+    background: white; border: 1px solid var(--border); border-radius: 12px;
+    height: calc(100vh - 220px); min-height: 420px; overflow-y: auto;
+  }
+  .report-left { flex: 1 1 44%; padding: 0; }
+  .report-right { flex: 1 1 56%; display: flex; flex-direction: column; padding: 0; }
+
+  table.report-table { font-size: 0.84rem; }
+  .report-table thead th {
+    position: sticky; top: 0; background: #009499; color: white;
+    text-align: left; padding: 8px 12px; font-size: 0.76rem;
+    text-transform: uppercase; letter-spacing: 0.03em; z-index: 2; border-bottom: none;
+  }
+  .report-table th.col-no { width: 36px; }
+  .report-table td { padding: 8px 12px; vertical-align: top; color: #1E293B; }
+  .report-table tr.report-group-row td {
+    background: #F8FAFC; color: var(--muted); font-weight: 600; font-size: 0.76rem;
+    text-transform: uppercase; letter-spacing: 0.03em; padding: 10px 14px;
+  }
+  .report-table tr:hover:not(.report-group-row) { background: #F8FAFC; }
+  .entry-sep { border: none; border-top: 1px dashed var(--border); margin: 8px 0; }
+  .entry-block { padding: 2px 0; }
+  .entry-none { color: #94A3B8; font-style: italic; }
+  .report-link { color: #009499; font-weight: 500; text-decoration: none; font-size: 0.82rem; white-space: nowrap; }
+  .report-link:hover { text-decoration: underline; }
+  .report-link.active { color: #006B6E; font-weight: 700; }
+  .report-link.not-located { color: #B45309; }
+  .link-na { color: #CBD5E1; font-size: 0.82rem; }
+
+  .viewer-toolbar {
+    display: flex; align-items: center; gap: 10px; padding: 10px 14px;
+    border-bottom: 1px solid var(--border); background: #F8FAFC;
+    position: sticky; top: 0; z-index: 2; flex-shrink: 0;
+  }
+  .viewer-doc-title { font-size: 0.82rem; font-weight: 600; color: var(--text); flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .viewer-page-nav { display: flex; align-items: center; gap: 6px; }
+  .viewer-page-nav button {
+    background: white; border: 1px solid var(--border); border-radius: 6px; padding: 4px 10px;
+    cursor: pointer; font-size: 0.8rem; color: #334155;
+  }
+  .viewer-page-nav button:disabled { color: #CBD5E1; cursor: not-allowed; }
+  .viewer-page-indicator { font-size: 0.78rem; color: var(--muted); min-width: 70px; text-align: center; }
+  .viewer-body { flex: 1; overflow-y: auto; background: var(--border); padding: 16px; display: flex; justify-content: center; }
+  .viewer-placeholder { margin: auto; color: #94A3B8; font-size: 0.9rem; text-align: center; padding: 40px; }
+  .viewer-canvas-wrap { display: none; }
+  .viewer-canvas-wrap canvas { background: white; box-shadow: 0 2px 10px rgba(0,0,0,0.15); }
+  .viewer-notfound-banner {
+    display: none; background: #FFFBEB; border: 1px solid #FDE68A; color: #92400E;
+    font-size: 0.8rem; padding: 10px 14px; margin: -16px -16px 16px -16px;
+    width: calc(100% + 32px);
+  }
+  .docx-card { display: none; margin: auto; max-width: 420px; background: white; border-radius: 12px; padding: 28px; text-align: center; border: 1px solid var(--border); }
+  .docx-card h3 { font-size: 1rem; font-weight: 600; margin-bottom: 6px; }
+  .docx-card .docx-label { font-size: 0.78rem; color: var(--muted); margin-bottom: 14px; }
+  .docx-card .docx-section { font-size: 0.92rem; color: #009499; font-weight: 500; margin-bottom: 14px; }
+  .docx-card .docx-hint { font-size: 0.78rem; color: #94A3B8; margin-bottom: 16px; }
+
+  @media (max-width: 960px) {
+    .report-split { flex-direction: column; }
+    .report-left, .report-right { height: 70vh; width: 100%; }
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>Legal Companion</h1>
+  <p class="subtitle" id="page-subtitle">Agreement Summary</p>
+
+  <div id="view-loading" class="card">
+    <span class="spinner"></span> Loading job status&hellip;
+  </div>
+
+  <div id="view-error" class="card hidden">
+    <div class="banner err" id="error-banner"></div>
+    <div class="btn-row" id="error-return-row"></div>
+  </div>
+
+  <div id="view-property" class="card hidden">
+    <div id="property-banner"></div>
+    <p class="progress-summary" id="property-summary"></p>
+    <table class="tenant-table">
+      <thead><tr><th>Tenant</th><th>Status</th><th></th></tr></thead>
+      <tbody id="property-rows"></tbody>
+    </table>
+    <div class="btn-row" id="property-return-row"></div>
+  </div>
+
+  <div id="view-progress" class="card hidden">
+    <span class="spinner"></span> <strong>Processing&hellip;</strong>
+    <ul class="phase-list" id="phase-list"></ul>
+    <div id="back-link-row" class="btn-row"></div>
+  </div>
+
+  <div id="view-verify" class="card hidden">
+    <div class="banner warn">A few fields need your confirmation before this summary can finish.</div>
+    <div id="verify-items"></div>
+    <div class="btn-row">
+      <button class="btn-primary" id="verify-submit-btn">Submit &amp; Continue</button>
+      <button class="btn-secondary" id="verify-skip-btn">Skip remaining (leave flagged)</button>
+    </div>
+  </div>
+
+</div>
+
+<!-- Report screen (table + live document viewer) - wide, outside the
+     narrow .wrap other screens use, same "wide container" pattern as
+     static/index.html's #step-report. -->
+<div class="wrap-wide hidden" id="view-complete">
+  <div class="report-header">
+    <h2 id="report-title">Summary Report</h2>
+    <div class="report-actions">
+      <a class="btn btn-brand" id="download-docx-btn" target="_blank">Download Report</a>
+    </div>
+  </div>
+  <div class="btn-row" id="complete-return-row" style="margin-bottom:16px;"></div>
+
+  <div class="report-split">
+    <div class="report-left">
+      <table class="report-table">
+        <thead>
+          <tr>
+            <th class="col-no">No.</th>
+            <th>Categories</th>
+            <th>Summary</th>
+            <th>Section</th>
+          </tr>
+        </thead>
+        <tbody id="report-rows"></tbody>
+      </table>
+    </div>
+    <div class="report-right">
+      <div class="viewer-toolbar">
+        <div class="viewer-doc-title" id="viewer-doc-title">No document selected</div>
+        <div class="viewer-page-nav" id="viewer-page-nav" style="display:none;">
+          <button id="viewer-prev">&#8249; Prev</button>
+          <span class="viewer-page-indicator" id="viewer-page-indicator"></span>
+          <button id="viewer-next">Next &#8250;</button>
+        </div>
+      </div>
+      <div class="viewer-body" id="viewer-body">
+        <div class="viewer-placeholder" id="viewer-placeholder">
+          Click a section link on the left to open the source document here.
+        </div>
+        <div class="viewer-canvas-wrap" id="viewer-canvas-wrap">
+          <div class="viewer-notfound-banner" id="viewer-notfound-banner">Could not pinpoint this exact section — showing page 1 of the document.</div>
+          <canvas id="viewer-canvas"></canvas>
+        </div>
+        <div class="docx-card" id="viewer-docx-card"></div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script>
+// pdf.js worker (vendored locally - same file static/index.html uses, no
+// CDN dependency at runtime).
+pdfjsLib.GlobalWorkerOptions.workerSrc = 'vendor/pdfjs/pdf.worker.js';
+
+const params = new URLSearchParams(location.search);
+const jobId = params.get('job');
+const parentJobId = params.get('parent');
+const POLL_MS = 1500;
+const PROPERTY_POLL_MS = 3000;
+let pollTimer = null;
+
+function $(id) { return document.getElementById(id); }
+function showOnly(id) {
+  ['view-loading', 'view-error', 'view-property', 'view-progress', 'view-verify', 'view-complete']
+    .forEach(v => $(v).classList.toggle('hidden', v !== id));
+}
+function escapeHtml(str) {
+  const div = document.createElement('div');
+  div.textContent = str == null ? '' : String(str);
+  return div.innerHTML;
+}
+function cssEscape(str) { return String(str).replace(/["\\]/g, '\\$&'); }
+function clearPoll() { if (pollTimer) { clearTimeout(pollTimer); pollTimer = null; } }
+
+function formatDuration(totalSeconds) {
+  const mins = Math.round(totalSeconds / 60);
+  if (mins < 1) return 'less than a minute';
+  if (mins === 1) return 'about a minute';
+  if (mins < 60) return `about ${mins} minutes`;
+  const hrs = Math.floor(mins / 60);
+  const remMins = mins % 60;
+  return `about ${hrs}h ${remMins}m`;
+}
+
+function returnButtonHtml(returnUrl) {
+  if (!returnUrl) return '';
+  return `<a class="btn btn-secondary" href="${escapeHtml(returnUrl)}">&larr; Return to Property</a>`;
+}
+function backToPropertyHtml() {
+  if (!parentJobId) return '';
+  return `<a class="btn btn-secondary" href="legal_companion.html?job=${encodeURIComponent(parentJobId)}">&larr; Back to property overview</a>`;
+}
+
+const PHASE_LABELS = {
+  launch: 'Launch', resolve_folder: 'Resolve folder', ingest: 'Reading documents',
+  ai_extract: 'AI extraction', verify_human: 'Human verification', retry: 'Retry pass',
+  output: 'Generating output',
+};
+
+function renderPhases(phases) {
+  const entries = Object.entries(phases || {});
+  $('phase-list').innerHTML = entries.map(([k, v]) => `
+    <li><span class="phase-name">${escapeHtml(PHASE_LABELS[k] || k)}</span><span class="phase-value">${escapeHtml(v)}</span></li>
+  `).join('') || '<li class="phase-name">Starting&hellip;</li>';
+}
+
+async function pollJob() {
+  if (!jobId) {
+    showOnly('view-error');
+    $('error-banner').textContent = 'Missing job parameter in the URL.';
+    return;
+  }
+  let data;
+  try {
+    const resp = await fetch(`/legal-companion/ui-status/${jobId}`);
+    if (!resp.ok) {
+      const body = await resp.json().catch(() => ({}));
+      throw new Error(body.detail || `Could not load job status (HTTP ${resp.status})`);
+    }
+    data = await resp.json();
+  } catch (err) {
+    showOnly('view-error');
+    $('error-banner').textContent = err.message;
+    $('error-return-row').innerHTML = '';
+    return;
+  }
+
+  if (data.kind === 'property') {
+    renderProperty(data);
+    return;
+  }
+  renderJob(data);
+}
+
+function renderProperty(data) {
+  showOnly('view-property');
+  $('page-subtitle').textContent = 'Property summary \u2014 grouped by tenant';
+
+  if (data.resolving) {
+    $('property-banner').innerHTML = '<div class="banner warn"><span class="spinner"></span>Resolving property folder structure\u2026</div>';
+    $('property-summary').textContent = '';
+    $('property-rows').innerHTML = '';
+    $('property-return-row').innerHTML = '';
+    clearPoll();
+    pollTimer = setTimeout(pollJob, PROPERTY_POLL_MS);
+    return;
+  }
+
+  if (data.error && (!data.tenants || data.tenants.length === 0)) {
+    $('property-banner').innerHTML = `<div class="banner err">${escapeHtml(data.error)}</div>`;
+    $('property-summary').textContent = '';
+    $('property-rows').innerHTML = '';
+    $('property-return-row').innerHTML = returnButtonHtml(data.return_url);
+    return;
+  }
+
+  const tenants = data.tenants || [];
+  const doneCount = tenants.filter(t => t.status === 'complete' || t.status === 'error').length;
+  const needsReview = tenants.filter(t => t.status === 'needs_verification').length;
+  const queuedCount = tenants.filter(t => t.status === 'queued').length;
+  const processingCount = tenants.filter(t => t.status === 'processing').length;
+
+  $('property-banner').innerHTML = '';
+
+  let summary = `${doneCount} of ${tenants.length} tenant(s) finished`;
+  if (needsReview) summary += ` \u2014 ${needsReview} need your review`;
+  let expectation;
+  if (data.estimated_seconds_remaining != null) {
+    expectation = `${formatDuration(data.estimated_seconds_remaining)} remaining (estimate, based on how long finished tenants have taken)`;
+  } else if (queuedCount + processingCount > 0) {
+    expectation = `Processing up to ${data.concurrency_limit} tenant(s) at a time \u2014 ` +
+      `${processingCount} in progress, ${queuedCount} waiting their turn. Large properties take a while; ` +
+      `an estimate will appear once a few tenants finish.`;
+  } else {
+    expectation = '';
+  }
+  $('property-summary').innerHTML = escapeHtml(summary) + (expectation ? `<br>${escapeHtml(expectation)}` : '');
+
+  $('property-rows').innerHTML = tenants.map(t => {
+    const badge = `<span class="badge badge-${t.status}">${t.status.replace(/_/g, ' ')}</span>`;
+    let action = '';
+    if (t.status === 'needs_verification' || t.status === 'complete') {
+      action = `<a class="btn btn-secondary" href="legal_companion.html?job=${encodeURIComponent(t.job_id)}&parent=${encodeURIComponent(jobId)}">${t.status === 'complete' ? 'View' : 'Review'}</a>`;
+    } else if (t.status === 'error') {
+      action = `<span title="${escapeHtml(t.error || '')}" style="color:var(--err-text);font-size:12px;">${escapeHtml((t.error || 'Failed').slice(0, 60))}</span>`;
+    } else if (t.status === 'queued') {
+      action = `<span style="color:var(--muted);font-size:12px;">Waiting to start\u2026</span>`;
+    } else if (t.status === 'processing') {
+      action = `<span style="color:var(--muted);font-size:12px;">In progress\u2026</span>`;
+    }
+    return `<tr><td>${escapeHtml(t.tenant)}</td><td>${badge}</td><td>${action}</td></tr>`;
+  }).join('');
+
+  const allTerminal = tenants.length > 0 && tenants.every(t => t.status === 'complete' || t.status === 'error');
+  $('property-return-row').innerHTML = allTerminal ? returnButtonHtml(data.return_url) : '';
+
+  clearPoll();
+  if (!allTerminal) {
+    pollTimer = setTimeout(pollJob, PROPERTY_POLL_MS);
+  }
+}
+
+function renderJob(data) {
+  $('page-subtitle').textContent = data.tenant_label ? `Tenant: ${data.tenant_label}` : 'Agreement Summary';
+
+  if (data.status === 'error') {
+    showOnly('view-error');
+    const detail = data.error_kind ? ` (${data.error_kind})` : '';
+    $('error-banner').textContent = (data.error || 'Processing failed') + detail;
+    $('error-return-row').innerHTML = (backToPropertyHtml() + ' ' + returnButtonHtml(data.return_url)).trim();
+    return;
+  }
+
+  if (data.status === 'needs_verification') {
+    clearPoll();
+    showVerificationForm(data.verification_items || []);
+    return;
+  }
+
+  if (data.status === 'complete') {
+    clearPoll();
+    showComplete(data);
+    return;
+  }
+
+  // queued or processing
+  showOnly('view-progress');
+  const progressLabel = document.querySelector('#view-progress strong');
+  if (progressLabel) {
+    progressLabel.textContent = data.status === 'queued'
+      ? 'Waiting for a processing slot\u2026'
+      : 'Processing\u2026';
+  }
+  renderPhases(data.status === 'queued' ? {} : data.phases);
+  $('back-link-row').innerHTML = backToPropertyHtml();
+  clearPoll();
+  pollTimer = setTimeout(pollJob, POLL_MS);
+}
+
+function showVerificationForm(items) {
+  showOnly('view-verify');
+  const container = $('verify-items');
+
+  if (!items.length) {
+    container.innerHTML = '<p style="color:var(--muted);">No details available for the flagged field(s).</p>';
+  }
+
+  container.innerHTML = items.map(item => {
+    const screenshotHtml = item.screenshot_url
+      ? `<img class="verify-screenshot" src="${item.screenshot_url}" alt="Source document excerpt">`
+      : '<p style="color:var(--muted);font-size:13px;">No source screenshot available for this field.</p>';
+
+    const aiRowHtml = item.ai_confident
+      ? `<div class="verify-ai-row" data-ai-row="${escapeHtml(item.field)}">
+           <input type="checkbox" checked data-verify-checkbox="${escapeHtml(item.field)}">
+           <div>
+             <div class="ai-label">AI read this as</div>
+             <div class="ai-value" data-ai-value-label="${escapeHtml(item.field)}">${escapeHtml(item.ai_value)}</div>
+           </div>
+         </div>`
+      : `<div class="verify-ai-row unresolved">
+           <div>
+             <div class="ai-label">AI could not confidently read this</div>
+             <div class="ai-value">Please enter the correct value below</div>
+           </div>
+         </div>`;
+
+    const inputPlaceholder = item.is_date ? 'e.g. November 22, 2019' : 'Type the correct value here...';
+
+    return `
+      <div class="verify-item" data-field="${escapeHtml(item.field)}">
+        <div class="verify-item-header">
+          <span>&#9888;</span>
+          <span class="field-name">${escapeHtml(item.label || item.field)}</span>
+          ${item.source_file ? `<span class="source-file">${escapeHtml(item.source_file)}</span>` : ''}
+        </div>
+        <div>
+          ${item.instruction ? `<p class="verify-instruction">${escapeHtml(item.instruction)}</p>` : ''}
+          ${screenshotHtml}
+          ${aiRowHtml}
+          <div class="verify-input-row">
+            <label>${item.ai_confident ? 'Or, if the AI got it wrong, enter the correct value' : 'Enter the correct value'}</label>
+            <input type="text" data-verify-input="${escapeHtml(item.field)}"
+                   placeholder="${escapeHtml(inputPlaceholder)}" ${item.ai_confident ? 'disabled' : ''}>
+            ${item.ai_confident ? '' : '<div class="verify-skip-note">Leave blank to keep this field flagged "NEEDS VERIFICATION" in the report.</div>'}
+          </div>
+        </div>
+      </div>
+    `;
+  }).join('');
+
+  container.querySelectorAll('[data-verify-checkbox]').forEach(checkbox => {
+    const field = checkbox.getAttribute('data-verify-checkbox');
+    const input = container.querySelector(`[data-verify-input="${cssEscape(field)}"]`);
+    checkbox.addEventListener('change', () => {
+      input.disabled = checkbox.checked;
+      if (checkbox.checked) input.value = '';
+    });
+  });
+  container.querySelectorAll('[data-ai-value-label]').forEach(label => {
+    const field = label.getAttribute('data-ai-value-label');
+    const checkbox = container.querySelector(`[data-verify-checkbox="${cssEscape(field)}"]`);
+    label.addEventListener('click', () => {
+      checkbox.checked = !checkbox.checked;
+      checkbox.dispatchEvent(new Event('change'));
+    });
+  });
+
+  const submitBtn = $('verify-submit-btn');
+  const skipBtn = $('verify-skip-btn');
+
+  const doSubmit = async (corrections) => {
+    submitBtn.disabled = true; skipBtn.disabled = true;
+    submitBtn.textContent = 'Submitting...';
+    try {
+      const resp = await fetch(`/api/verify/${jobId}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ corrections }),
+      });
+      if (!resp.ok) {
+        const body = await resp.json().catch(() => ({}));
+        throw new Error(body.detail || 'Failed to submit corrections');
+      }
+      showOnly('view-progress');
+      pollTimer = setTimeout(pollJob, 300);
+    } catch (err) {
+      showOnly('view-error');
+      $('error-banner').textContent = err.message;
+      $('error-return-row').innerHTML = backToPropertyHtml();
+    } finally {
+      submitBtn.disabled = false; skipBtn.disabled = false;
+      submitBtn.textContent = 'Submit & Continue';
+    }
+  };
+
+  submitBtn.onclick = () => {
+    const corrections = {};
+    items.forEach(item => {
+      const checkbox = container.querySelector(`[data-verify-checkbox="${cssEscape(item.field)}"]`);
+      const input = container.querySelector(`[data-verify-input="${cssEscape(item.field)}"]`);
+      if (checkbox && checkbox.checked) {
+        corrections[item.field] = item.ai_value;
+      } else if (input && input.value.trim()) {
+        corrections[item.field] = input.value.trim();
+      }
+    });
+    doSubmit(corrections);
+  };
+  skipBtn.onclick = () => doSubmit({});
+}
+
+// ============================================================
+// REPORT SCREEN (table + document viewer) - ported from
+// static/index.html's showReport/buildReportTable/viewer functions.
+// Same behavior; currentJobId -> jobId, showStep('report') -> showOnly.
+// ============================================================
+let reportRowsByKey = {};
+let viewer = {
+  pdfDoc: null,
+  source: null,   // filename currently loaded into pdfDoc
+  pageNum: 1,      // 1-indexed, matches pdf.js convention
+  pageCount: 0,
+};
+
+async function showComplete(data) {
+  showOnly('view-complete');
+  $('download-docx-btn').href = `/api/download/${jobId}`;
+  $('complete-return-row').innerHTML = (backToPropertyHtml() + ' ' + returnButtonHtml(data.return_url)).trim();
+
+  try {
+    const resp = await fetch(`/api/report/${jobId}`);
+    const report = await resp.json();
+    if (!resp.ok || !Array.isArray(report.rows)) {
+      $('report-rows').innerHTML = `<tr><td colspan="4">${escapeHtml(report.detail || 'Could not load the report for this job.')}</td></tr>`;
+      return;
+    }
+    $('report-title').textContent = `${report.agreement_name || 'Summary'} Report`;
+    buildReportTable(jobId, report.rows);
+    resetViewer();
+  } catch (err) {
+    // Download buttons still work even if the table/viewer fails to load.
+  }
+}
+
+function buildReportTable(jobId, rows) {
+  reportRowsByKey = {};
+  rows.forEach(r => { reportRowsByKey[r.key] = r; });
+
+  const tbody = $('report-rows');
+  let html = '';
+  let lastSectionTitle = null;
+
+  rows.forEach(row => {
+    if (row.section_title !== lastSectionTitle) {
+      html += `<tr class="report-group-row"><td colspan="4">${escapeHtml(row.section_title)}</td></tr>`;
+      lastSectionTitle = row.section_title;
+    }
+
+    // Only the CURRENT/controlling entry (entries[0] - the merge logic
+    // already orders current first, prior amendments after) - this report
+    // shows the one value that's actually legally in effect today, not a
+    // stacked history of every amendment's version of the same field.
+    const current = row.entries[0] || { is_none: true };
+
+    const interpBlocks = `<div class="entry-block${current.is_none ? ' entry-none' : ''}">${escapeHtml(current.interpretation || (current.is_none ? 'None' : '—'))}</div>`;
+
+    // Section doubles as the link - clicking the section citation itself
+    // opens that entry's source document (no separate "Link"/"View"
+    // column, to give the table and the document viewer more room).
+    const sectionBlocks = (() => {
+      const label = current.section || current.doc_label || '—';
+      if (current.is_none || !current.source) {
+        return `<div class="entry-block"><span class="link-na">${escapeHtml(label)}</span></div>`;
+      }
+      const suffix = current.is_pdf ? (current.located ? ' →' : ' (p.1)') : '';
+      const linkCls = current.is_pdf && !current.located ? 'report-link not-located' : 'report-link';
+      return `<div class="entry-block"><a href="#" class="${linkCls}" data-row-key="${escapeHtml(row.key)}" data-entry-index="0" title="${escapeHtml(current.source)}">${escapeHtml(label)}${suffix}</a></div>`;
+    })();
+
+    html += `<tr>
+      <td>${row.no}</td>
+      <td>${escapeHtml(row.category)}</td>
+      <td>${interpBlocks}</td>
+      <td>${sectionBlocks}</td>
+    </tr>`;
+  });
+
+  tbody.innerHTML = html;
+
+  tbody.querySelectorAll('.report-link').forEach(a => {
+    a.addEventListener('click', (ev) => {
+      ev.preventDefault();
+      tbody.querySelectorAll('.report-link').forEach(x => x.classList.remove('active'));
+      a.classList.add('active');
+      const key = a.dataset.rowKey;
+      const idx = parseInt(a.dataset.entryIndex, 10);
+      const entry = reportRowsByKey[key].entries[idx];
+      onLinkClick(jobId, entry);
+    });
+  });
+}
+
+function resetViewer() {
+  viewer = { pdfDoc: null, source: null, pageNum: 1, pageCount: 0 };
+  $('viewer-doc-title').textContent = 'No document selected';
+  $('viewer-page-nav').style.display = 'none';
+  $('viewer-placeholder').style.display = 'block';
+  $('viewer-canvas-wrap').style.display = 'none';
+  $('viewer-docx-card').style.display = 'none';
+}
+
+function onLinkClick(jobId, entry) {
+  if (!entry.source) return;
+  if (!entry.is_pdf) {
+    showDocxCard(entry);
+    return;
+  }
+  loadPdfAndJump(jobId, entry);
+}
+
+function showDocxCard(entry) {
+  $('viewer-placeholder').style.display = 'none';
+  $('viewer-canvas-wrap').style.display = 'none';
+  const card = $('viewer-docx-card');
+  card.style.display = 'block';
+  card.innerHTML = `
+    <h3>${escapeHtml(entry.source)}</h3>
+    <div class="docx-label">${escapeHtml(entry.doc_label || 'Word document')}</div>
+    <div class="docx-section">${escapeHtml(entry.section || 'No section reference available')}</div>
+    <div class="docx-hint">This is a Word document — an inline page preview isn't available for .docx sources. Use the title and section above to find it in the original file.</div>
+    <a class="btn btn-secondary" href="/api/source/${encodeURIComponent(jobId)}?doc=${encodeURIComponent(entry.source)}" target="_blank" rel="noopener">Open Original File</a>
+  `;
+  $('viewer-page-nav').style.display = 'none';
+  $('viewer-doc-title').textContent = entry.source;
+}
+
+async function loadPdfAndJump(jobId, entry) {
+  $('viewer-placeholder').style.display = 'none';
+  $('viewer-docx-card').style.display = 'none';
+  $('viewer-canvas-wrap').style.display = 'block';
+  $('viewer-doc-title').textContent = entry.source;
+
+  try {
+    if (viewer.source !== entry.source) {
+      const url = `/api/source/${encodeURIComponent(jobId)}?doc=${encodeURIComponent(entry.source)}`;
+      const loadingTask = pdfjsLib.getDocument(url);
+      viewer.pdfDoc = await loadingTask.promise;
+      viewer.source = entry.source;
+      viewer.pageCount = viewer.pdfDoc.numPages;
+      $('viewer-page-nav').style.display = 'flex';
+    }
+    // Backend page numbers are 0-indexed; pdf.js pages are 1-indexed.
+    const pageNum = entry.located && entry.page != null ? entry.page + 1 : 1;
+    await renderPdfPage(pageNum, entry.located ? entry.y0 : null);
+    $('viewer-notfound-banner').style.display = entry.located ? 'none' : 'block';
+  } catch (err) {
+    $('viewer-canvas-wrap').style.display = 'none';
+    $('viewer-docx-card').style.display = 'block';
+    $('viewer-docx-card').innerHTML = `
+      <h3>Could not open document</h3>
+      <div class="docx-hint">${escapeHtml(err.message || String(err))}</div>
+    `;
+  }
+}
+
+async function renderPdfPage(pageNum, y0) {
+  pageNum = Math.max(1, Math.min(pageNum, viewer.pageCount));
+  const page = await viewer.pdfDoc.getPage(pageNum);
+
+  const containerWidth = Math.max(320, $('viewer-body').clientWidth - 48);
+  const baseViewport = page.getViewport({ scale: 1 });
+  const scale = containerWidth / baseViewport.width;
+  const viewport = page.getViewport({ scale });
+
+  const canvas = $('viewer-canvas');
+  canvas.width = viewport.width;
+  canvas.height = viewport.height;
+  const ctx = canvas.getContext('2d');
+  await page.render({ canvasContext: ctx, viewport }).promise;
+
+  viewer.pageNum = pageNum;
+  updatePageIndicator();
+
+  const body = $('viewer-body');
+  if (y0 != null) {
+    // Scroll so the matched section sits a little below the top of the
+    // view, with enough context above it to read comfortably - not
+    // jammed right against the edge.
+    const PADDING_PX = 80;
+    body.scrollTop = Math.max(0, y0 * scale - PADDING_PX);
+  } else {
+    body.scrollTop = 0;
+  }
+}
+
+function updatePageIndicator() {
+  $('viewer-page-indicator').textContent = `Page ${viewer.pageNum} / ${viewer.pageCount}`;
+  $('viewer-prev').disabled = viewer.pageNum <= 1;
+  $('viewer-next').disabled = viewer.pageNum >= viewer.pageCount;
+}
+
+$('viewer-prev').addEventListener('click', () => {
+  if (viewer.pdfDoc && viewer.pageNum > 1) renderPdfPage(viewer.pageNum - 1, null);
+});
+$('viewer-next').addEventListener('click', () => {
+  if (viewer.pdfDoc && viewer.pageNum < viewer.pageCount) renderPdfPage(viewer.pageNum + 1, null);
+});
+
+pollJob();
+</script>
+</body>
+</html>
