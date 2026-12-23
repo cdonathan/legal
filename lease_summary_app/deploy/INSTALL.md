@@ -12,8 +12,11 @@ its own copies of them.
 - `lease_summary_tool.py`, `redactor.py`, `redaction_whitelist.txt` - three
   modules the app imports that live one level up from `lease_summary_app/`
   (keep them at the same level, don't move them inside it).
-- `setup.bat` - one-time dependency install.
-- `start.bat` - starts the service. Point Task Scheduler at this.
+- `setup.bat` - one-time dependency install. Creates a `venv\` folder
+  here (not present in the zip) with this app's own Python packages,
+  separate from the shared `C:\python315` install.
+- `start.bat` - starts the service, using that `venv\`. Point Task
+  Scheduler at this.
 - `configure_env.example.bat` - template for the secrets/config this app
   needs as machine environment variables. Copy it, fill in real values,
   run once, then secure/delete your copy (see its own header comment).
@@ -29,14 +32,23 @@ above) to:
 ## 2. Install dependencies
 
 Run `setup.bat` from inside `C:\Applications\legalcompanion`. It:
-- Installs Python packages via `C:\python315\python.exe -m pip install
-  -r lease_summary_app\requirements.txt`.
+- Creates an isolated virtual environment in a new `venv\` folder right
+  here (using `C:\python315\python.exe` only to create it - it does
+  NOT install anything into the shared system Python).
+- Installs this app's Python packages into that `venv\`, not into
+  `C:\python315` itself.
 - Creates `C:\seedJura`, `C:\seedJura\logs`, and
   `C:\seedJura\Summary_Output` if they don't already exist (used for
   logs and saved output; separate from the app's own install location).
 
 If Python 3.15 is actually somewhere other than `C:\python315`, edit the
-`set PYTHON=` line at the top of both `setup.bat` and `start.bat` first.
+`set PYTHON=` line at the top of `setup.bat` first (`start.bat` doesn't
+need editing - it always uses the `venv\` this creates).
+
+**If this fails with "Access is denied":** see the troubleshooting entry
+in section 4 below - it's almost always a permissions issue, not a bug,
+and this venv-based setup already avoids the most common cause (writing
+into the shared `C:\python315` install).
 
 ## 3. Set required configuration (secrets)
 
@@ -85,6 +97,21 @@ say so. Common first-run issues and what they mean:
   `C:\OCR\tesseract.exe` actually exists on this machine; if OCR ever
   gets reinstalled somewhere else, update the `TESSERACT_CMD` line in
   `start.bat`.
+- `Access is denied` running `setup.bat` or `start.bat` - a Windows
+  permissions issue, not a code bug. In order of likelihood:
+  1. Run the script as Administrator. `setup.bat` creating the `venv\`
+     folder and writing into it needs write access to
+     `C:\Applications\legalcompanion` itself (not to `C:\python315`,
+     by design) - if even that's restricted, elevate.
+  2. `python.exe` may have Windows' "blocked" flag if it arrived via a
+     network copy/download. In PowerShell:
+     `Unblock-File C:\python315\python.exe`.
+  3. Antivirus/EDR blocking `python.exe` outright - check Windows
+     Defender's (or your AV's) protection/block history.
+  4. If running under Task Scheduler with a specific service account,
+     confirm that account has at least read+execute on
+     `C:\python315\python.exe` and full control over
+     `C:\Applications\legalcompanion`.
 
 ## 5. Keep it running (auto-start + restart on failure)
 

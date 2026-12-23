@@ -5,7 +5,17 @@ REM Run this directly to test, or point Task Scheduler at it to
 REM run automatically at system startup. See INSTALL.md.
 REM ============================================================
 
-set PYTHON=C:\python315\python.exe
+REM Uses the venv setup.bat created (under this package's own folder),
+REM NOT C:\python315\python.exe directly - the venv has this app's
+REM dependencies installed into it without needing write access to the
+REM shared system Python's site-packages.
+set PYTHON=%~dp0venv\Scripts\python.exe
+
+if not exist "%PYTHON%" (
+    echo ERROR: %PYTHON% not found. Run setup.bat first.
+    pause
+    exit /b 1
+)
 
 REM Tesseract OCR - confirmed with SJ: tesseract.exe sits directly in
 REM C:\OCR, so this is correct as-is. If that ever changes, update this
