@@ -39,13 +39,17 @@ CODES = {
     "E111": "OCR required but Tesseract binary not found",
     "E112": "OCR processing failed",
     # AI errors (E2xx)
-    "E200": "OpenAI API key not found",
-    "E201": "OpenAI authentication failed",
-    "E202": "OpenAI quota/billing issue",
-    "E203": "OpenAI service unreachable after retries",
+    # These describe AWS Bedrock failures (the OpenAI backend these codes
+    # were originally written for was fully replaced - see engine.py's
+    # migration notes). Kept the original E2xx codes/numbering so nothing
+    # downstream that keys off the code string needs to change.
+    "E200": "AWS Bedrock credentials not found",
+    "E201": "AWS Bedrock authentication/access denied",
+    "E202": "AWS Bedrock quota/billing issue",
+    "E203": "AWS Bedrock service unreachable after retries",
     "E204": "AI response was not valid JSON",
     "E205": "AI returned no fields",
-    "E206": "OpenAI request timed out repeatedly",
+    "E206": "AWS Bedrock request timed out repeatedly",
     "E207": "Circuit breaker tripped - repeated timeouts, aborted job",
     # Verification errors (E3xx)
     "E300": "Source verification error",

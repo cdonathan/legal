@@ -724,9 +724,8 @@ def analyze_with_ai(
     except RuntimeError as e:
         # No API key
         raise _make_ai_error(
-            "OpenAI API key not found. Place your key in "
-            "C:\\seedJura\\openai_api_key.txt or set the OPENAI_API_KEY "
-            "environment variable.",
+            "AWS credentials not found. Set AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY "
+            "environment variables, or configure a profile in ~/.aws/credentials.",
             str(e),
         )
 
@@ -914,9 +913,8 @@ def analyze_combined_with_ai(
         client = get_openai_client()
     except RuntimeError as e:
         raise _make_ai_error(
-            "OpenAI API key not found. Place your key in "
-            "C:\\seedJura\\openai_api_key.txt or set the OPENAI_API_KEY "
-            "environment variable.",
+            "AWS credentials not found. Set AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY "
+            "environment variables, or configure a profile in ~/.aws/credentials.",
             str(e),
         )
 
@@ -996,9 +994,8 @@ def analyze_documents_parallel(
         client = get_openai_client()
     except RuntimeError as e:
         raise _make_ai_error(
-            "OpenAI API key not found. Place your key in "
-            "C:\\seedJura\\openai_api_key.txt or set the OPENAI_API_KEY "
-            "environment variable.",
+            "AWS credentials not found. Set AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY "
+            "environment variables, or configure a profile in ~/.aws/credentials.",
             str(e),
         )
 
@@ -1081,7 +1078,7 @@ def analyze_documents_parallel(
     if tripped:
         raise _make_ai_error(
             f"Batch extraction aborted: {timeout_failures}/{len(doc_jobs)} document(s) timed out. "
-            "The OpenAI service appears to be slow or unresponsive right now.",
+            "AWS Bedrock appears to be slow or unresponsive right now.",
             "", kind="circuit_breaker",
         )
 
@@ -1677,9 +1674,8 @@ def interpret_fields(
         client = get_openai_client()
     except RuntimeError as e:
         raise _make_ai_error(
-            "OpenAI API key not found. Place your key in "
-            "C:\\seedJura\\openai_api_key.txt or set the OPENAI_API_KEY "
-            "environment variable.",
+            "AWS credentials not found. Set AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY "
+            "environment variables, or configure a profile in ~/.aws/credentials.",
             str(e),
         )
 
@@ -1705,7 +1701,7 @@ def interpret_fields(
     interpretations: Dict[str, str] = {}
     errors = []
     timeout_failures = 0
-    # If this many (or more) batches time out, the OpenAI service is almost
+    # If this many (or more) batches time out, AWS Bedrock is almost
     # certainly slow/unresponsive right now - stop feeding it more work and
     # fail the job cleanly instead of grinding through every remaining batch's
     # own 3x retry-with-backoff cycle (each up to ~6 min) one by one.
@@ -1756,8 +1752,8 @@ def interpret_fields(
     if tripped:
         raise _make_ai_error(
             f"Interpretation pass aborted: {timeout_failures}/{len(batches)} batch(es) timed out. "
-            "The OpenAI service appears to be slow or unresponsive right now. "
-            "Try again later, or check status.openai.com.",
+            "AWS Bedrock appears to be slow or unresponsive right now. "
+            "Try again later, or check health.aws.amazon.com.",
             "; ".join(f"batch {i}: {msg}" for i, msg in errors),
             kind="circuit_breaker",
         )
@@ -1881,9 +1877,8 @@ def suggest_improvements(
         client = get_openai_client()
     except RuntimeError as e:
         raise _make_ai_error(
-            "OpenAI API key not found. Place your key in "
-            "C:\\seedJura\\openai_api_key.txt or set the OPENAI_API_KEY "
-            "environment variable.",
+            "AWS credentials not found. Set AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY "
+            "environment variables, or configure a profile in ~/.aws/credentials.",
             str(e),
         )
 

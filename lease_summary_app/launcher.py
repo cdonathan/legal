@@ -104,7 +104,9 @@ def _check_dependencies():
         else:
             print("  [!] OCR NOT available - scanned PDFs cannot be processed.")
             print("      Digital (text-based) PDFs will still work fine.")
-            print("      To enable OCR, install Tesseract or use the bundled version.")
+            print("      To enable OCR, install Tesseract, or if it's already installed")
+            print("      somewhere this app doesn't check automatically, set the")
+            print("      TESSERACT_CMD environment variable to its folder or exe path.")
     except Exception:
         pass
 

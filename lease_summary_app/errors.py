@@ -39,7 +39,7 @@ class EmptyDocumentError(ProcessingError):
 
 
 class AIServiceError(ProcessingError):
-    """OpenAI API call failed (network, rate limit, auth, quota)."""
+    """AWS Bedrock API call failed (network, rate limit, auth, quota)."""
     pass
 
 

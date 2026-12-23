@@ -238,9 +238,53 @@ them.
       launch doesn't carry `agreement_type` per tenant.
 
 **Phase 2 — Package for a real install**
-- [ ] Decide the deployment artifact for SJ's server: the existing
-      PyInstaller exe path (`build_exe.py`), a plain Python service, or
-      containerized.
+- [x] Decide the deployment artifact for SJ's server: a **plain Python
+      service**, not the PyInstaller exe (`build_exe.py` stays maintained
+      separately for desktop/individual distribution only) and not a
+      container (no confirmed Windows-container support on SJ's side).
+      Reasoning: matches how the app has actually been run/tested all
+      session, and is the fastest path to patch issues after install.
+- [x] SJ's actual install paths on their server (given directly by SJ, not
+      guessed):
+      - Python: `C:\python315`
+      - Tesseract OCR: `C:\OCR`
+      - App install root: `C:\Applications\legalcompanion`
+- [x] None of the above get reinstalled by `BUILD.bat`/the desktop
+      installer - that installer is for the separate desktop EXE path.
+      For SJ's server, the app needs to be told where these already-
+      installed things live:
+      - Tesseract: `lease_summary_tool._find_tesseract()` previously only
+        checked `PATH` + a fixed list of common Windows install paths -
+        `C:\OCR` wasn't one of them. Added a `TESSERACT_CMD` environment
+        variable override (checked first, before PATH/guessing) - set it
+        to `C:\OCR` if `tesseract.exe` sits directly in that folder, or to
+        the exact `tesseract.exe` path if it's nested one level deeper
+        (**unconfirmed - verify which on SJ's server before relying on
+        it**).
+      - Python: no code change needed - it's the interpreter that *runs*
+        this app, not something the app looks up at runtime. Install/run
+        using `C:\python315\python.exe` explicitly in whatever service
+        wrapper/script launches it (e.g.
+        `C:\python315\python.exe -m pip install -r requirements.txt`,
+        then `C:\python315\python.exe -m uvicorn app:app --host 127.0.0.1
+        --port 8092` from inside the deployed `lease_summary_app/`).
+      - App install root: deploy the repo (at minimum `lease_summary_app/`
+        plus the root-level `lease_summary_tool.py`, `redactor.py`,
+        `redaction_whitelist.txt`, `field_anchors.json` it imports) under
+        `C:\Applications\legalcompanion`. `graph_client.py`/
+        `legal_companion.py`'s secrets-file fallback already resolves
+        relative to wherever those two files physically land, so this
+        needs no extra config - it's in addition to (not instead of) the
+        `C:\seedJura` secrets/logs/templates location the app already
+        uses, which doesn't need to move.
+- [ ] Required env vars for the service process (Graph credentials and AWS
+      credentials already exist - see below - the one unresolved item is
+      confirming `TESSERACT_CMD`'s exact value):
+      `TESSERACT_CMD`, `LC_GRAPH_TENANT_ID`, `LC_GRAPH_CLIENT_ID`,
+      `LC_GRAPH_CLIENT_SECRET`, `SJ_LC_JWT_SECRET`,
+      `LC_DELIVERABLES_API_KEY`, plus AWS credentials for Bedrock (env
+      vars, `~/.aws/credentials`, or an IAM role - boto3's standard chain,
+      already resolvable in this environment).
 - [ ] Write the actual install runbook: secrets handoff, the reverse-proxy
       rule SJ needs to add, port, how to push an update later.
 

@@ -544,23 +544,45 @@ def _extract_pdf(file_path: str) -> str:
 
 def _find_tesseract() -> str:
     """
-    Locate the Tesseract executable. Checks PATH, common install locations,
-    and a bundled copy next to the app. Returns the path or "" if not found.
+    Locate the Tesseract executable. Checks, in order:
+      1. TESSERACT_CMD env var - an explicit override for a server that
+         already has Tesseract installed somewhere this function has no
+         way to guess (e.g. SJ's own server, which has its own existing
+         install layout we don't control and aren't reinstalling via the
+         desktop installer's BUILD.bat). Set this to either the full path
+         to tesseract.exe, or the directory containing it.
+      2. PATH
+      3. A short list of common Windows install locations - a convenience
+         for ad-hoc/desktop installs, NOT something a real deployment
+         should rely on silently matching; set TESSERACT_CMD instead if
+         Tesseract lives somewhere else.
+      4. A bundled copy next to the app/exe.
+    Returns the path or "" if not found.
     """
     import shutil as _shutil
 
-    # 1. Already on PATH
+    # 1. Explicit override - always wins if set, even if it turns out to be
+    # wrong (fail loudly with "not found" rather than silently falling
+    # through to a guess that happens to also have a tesseract.exe on it).
+    env_override = os.environ.get("TESSERACT_CMD", "").strip()
+    if env_override:
+        candidate = env_override
+        if os.path.isdir(candidate):
+            candidate = os.path.join(candidate, "tesseract.exe")
+        return candidate if os.path.exists(candidate) else ""
+
+    # 2. Already on PATH
     found = _shutil.which("tesseract")
     if found:
         return found
 
-    # 2. Common Windows install locations
+    # 3. Common Windows install locations
     candidates = [
         r"C:\Program Files\Tesseract-OCR\tesseract.exe",
         r"C:\Program Files (x86)\Tesseract-OCR\tesseract.exe",
         r"C:\seedJura\Tesseract-OCR\tesseract.exe",
     ]
-    # 3. Bundled copy next to the app / exe
+    # 4. Bundled copy next to the app / exe
     app_dir = os.path.dirname(os.path.abspath(__file__))
     candidates.append(os.path.join(app_dir, "Tesseract-OCR", "tesseract.exe"))
     candidates.append(os.path.join(app_dir, "lease_summary_app", "Tesseract-OCR", "tesseract.exe"))
