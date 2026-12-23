@@ -256,11 +256,9 @@ them.
       - Tesseract: `lease_summary_tool._find_tesseract()` previously only
         checked `PATH` + a fixed list of common Windows install paths -
         `C:\OCR` wasn't one of them. Added a `TESSERACT_CMD` environment
-        variable override (checked first, before PATH/guessing) - set it
-        to `C:\OCR` if `tesseract.exe` sits directly in that folder, or to
-        the exact `tesseract.exe` path if it's nested one level deeper
-        (**unconfirmed - verify which on SJ's server before relying on
-        it**).
+        variable override (checked first, before PATH/guessing). Confirmed
+        with SJ: `tesseract.exe` sits directly in `C:\OCR`, so
+        `TESSERACT_CMD=C:\OCR` is the correct value.
       - Python: no code change needed - it's the interpreter that *runs*
         this app, not something the app looks up at runtime. Install/run
         using `C:\python315\python.exe` explicitly in whatever service
@@ -277,10 +275,8 @@ them.
         needs no extra config - it's in addition to (not instead of) the
         `C:\seedJura` secrets/logs/templates location the app already
         uses, which doesn't need to move.
-- [ ] Required env vars for the service process (Graph credentials and AWS
-      credentials already exist - see below - the one unresolved item is
-      confirming `TESSERACT_CMD`'s exact value):
-      `TESSERACT_CMD`, `LC_GRAPH_TENANT_ID`, `LC_GRAPH_CLIENT_ID`,
+- [x] Required env vars for the service process - all confirmed available:
+      `TESSERACT_CMD=C:\OCR`, `LC_GRAPH_TENANT_ID`, `LC_GRAPH_CLIENT_ID`,
       `LC_GRAPH_CLIENT_SECRET`, `SJ_LC_JWT_SECRET`,
       `LC_DELIVERABLES_API_KEY`, plus AWS credentials for Bedrock (env
       vars, `~/.aws/credentials`, or an IAM role - boto3's standard chain,
