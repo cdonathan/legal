@@ -39,3 +39,8 @@ lease_summary_app/build/
 lease_summary_app/dist/
 lease_summary_app/seedjura.spec
 
+# SJ-server install package staging/output - rebuilt on demand from
+# tracked files (see lease_summary_app/deploy/) by copying lease_summary_app/
+# + its 3 root-level dependencies + deploy/*, zipped. Not source itself.
+/sj_install_package/
+
