@@ -53,18 +53,25 @@
     margin-right: 8px;
   }
   @keyframes spin { to { transform: rotate(360deg); } }
+  @keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.4; } }
   .phase-list { list-style: none; padding: 0; margin: 16px 0 0; }
-  .phase-list li {
-    padding: 8px 0;
+  .phase-item {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 9px 0;
     border-bottom: 1px solid var(--border);
     font-size: 14px;
-    display: flex;
-    justify-content: space-between;
-    gap: 12px;
+    color: var(--muted);
   }
-  .phase-list li:last-child { border-bottom: none; }
-  .phase-name { color: var(--muted); }
-  .phase-value { font-weight: 500; text-align: right; }
+  .phase-item:last-child { border-bottom: none; }
+  .phase-item.active { color: var(--accent); font-weight: 600; }
+  .phase-item.done { color: var(--ok); }
+  .phase-item.failed { color: var(--err-text); font-weight: 600; }
+  .phase-dot { width: 9px; height: 9px; border-radius: 50%; background: var(--border); flex-shrink: 0; }
+  .phase-item.active .phase-dot { background: var(--accent); animation: pulse 1s infinite; }
+  .phase-item.done .phase-dot { background: var(--ok); }
+  .phase-item.failed .phase-dot { background: var(--err-text); animation: none; }
   .banner {
     border-radius: 8px;
     padding: 12px 16px;
@@ -335,17 +342,80 @@ function backToPropertyHtml() {
   return `<a class="btn btn-secondary" href="legal_companion.html?job=${encodeURIComponent(parentJobId)}">&larr; Back to property overview</a>`;
 }
 
-const PHASE_LABELS = {
-  launch: 'Launch', resolve_folder: 'Resolve folder', ingest: 'Reading documents',
-  ai_extract: 'AI extraction', verify_human: 'Human verification', retry: 'Retry pass',
-  output: 'Generating output',
+// The backend (app.py) reports progress as ~14 raw technical phase keys
+// (ingest, pii, classify, ai_extract, verify, locate, dates, merge,
+// verify_human, interpret, retry, qa, generate - see job_meta["phases"]).
+// Those are rolled up here into 4 user-facing stages. Within each stage,
+// the backend always runs the LAST key in that stage's list unconditionally
+// for a property-launch (multi-file) job, so that key's status is what
+// decides whether the whole stage shows as done.
+const STAGE_ORDER = ['reading', 'redacting', 'analyzing', 'summarizing'];
+const STAGE_LABELS = {
+  reading: 'Reading documents',
+  redacting: 'Redacting personal information',
+  analyzing: 'Analyzing lease terms',
+  summarizing: 'Generating summary',
+};
+const STAGE_PHASES = {
+  reading: ['ingest', 'classify'],
+  redacting: ['pii'],
+  analyzing: ['ai', 'ai_extract', 'verify', 'locate', 'dates', 'merge', 'verify_human', 'interpret', 'retry', 'qa'],
+  summarizing: ['generate'],
 };
 
+// Raw phase labels, used only for the small in-progress detail line under
+// the active stage (e.g. "Analyzing lease terms - AI interpretation: batch 2/4").
+const PHASE_LABELS = {
+  ingest: 'Reading documents', classify: 'Identifying lease and termination documents',
+  pii: 'Scanning for personal information', ai: 'AI raw extraction', ai_extract: 'AI raw extraction',
+  verify: 'Verifying against source text', locate: 'Locating sections in source document(s)',
+  dates: 'Determining key dates', merge: 'Merging document history',
+  verify_human: 'Human verification', interpret: 'AI interpretation',
+  retry: 'Targeted retry for incomplete fields', qa: 'AI QA / feedback pass',
+  generate: 'Generating summary document',
+};
+
+function phaseStatusClass(status) {
+  if (!status) return '';
+  if (status.startsWith('failed')) return 'failed';
+  if (status === 'running' || status.startsWith('running (') || status.startsWith('waiting')) return 'active';
+  if (status.startsWith('done') || status.startsWith('skipped')) return 'done';
+  return '';
+}
+
 function renderPhases(phases) {
-  const entries = Object.entries(phases || {});
-  $('phase-list').innerHTML = entries.map(([k, v]) => `
-    <li><span class="phase-name">${escapeHtml(PHASE_LABELS[k] || k)}</span><span class="phase-value">${escapeHtml(v)}</span></li>
-  `).join('') || '<li class="phase-name">Starting&hellip;</li>';
+  phases = phases || {};
+  const present = Object.keys(phases);
+
+  $('phase-list').innerHTML = STAGE_ORDER.map(stage => {
+    const stageKeys = STAGE_PHASES[stage];
+    const lastKey = stageKeys[stageKeys.length - 1];
+    const started = stageKeys.some(k => present.includes(k));
+    const failedKey = stageKeys.find(k => phaseStatusClass(phases[k]) === 'failed');
+    const lastDone = phaseStatusClass(phases[lastKey]) === 'done';
+    // Most-recently-appeared sub-phase, used to show a live detail line
+    // while the stage is in progress.
+    const currentKey = [...stageKeys].reverse().find(k => present.includes(k));
+
+    let cls = '';
+    let detail = '';
+    if (failedKey) {
+      cls = 'failed';
+      detail = `${PHASE_LABELS[failedKey] || failedKey}: ${phases[failedKey]}`;
+    } else if (lastDone) {
+      cls = 'done';
+    } else if (started) {
+      cls = 'active';
+      if (currentKey) {
+        const m = (phases[currentKey] || '').match(/\((.+)\)/);
+        detail = PHASE_LABELS[currentKey] || currentKey;
+        if (m) detail += `: ${m[1]}`;
+      }
+    }
+
+    const detailHtml = detail ? ` <span style="font-weight:400;opacity:0.75;">&mdash; ${escapeHtml(detail)}</span>` : '';
+    return `<li class="phase-item ${cls}"><span class="phase-dot"></span><span>${escapeHtml(STAGE_LABELS[stage])}${detailHtml}</span></li>`;
+  }).join('');
 }
 
 async function pollJob() {

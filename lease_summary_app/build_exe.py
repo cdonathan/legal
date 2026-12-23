@@ -89,19 +89,50 @@ a = Analysis(
     pathex=[app_dir, parent_dir],
     binaries=[],
     datas=[
-        # Static frontend
+        # Static frontend (whole directory - already covers vendor/pdfjs,
+        # vendor/brand, index.html, legal_companion.html, etc. since this
+        # is a recursive directory copy, not a cherry-picked file list).
         (os.path.join(app_dir, 'static'), 'static'),
-        # Agreement type configs
-        (os.path.join(app_dir, 'agreement_types', 'lease'), os.path.join('agreement_types', 'lease')),
-        (os.path.join(app_dir, 'agreement_types', '__init__.py'), 'agreement_types'),
-        (os.path.join(app_dir, 'agreement_types', 'base.py'), 'agreement_types'),
-        # Engine and XML export
+        # Agreement type configs - bundle the WHOLE agreement_types
+        # directory (lease/, psa/, __init__.py, base.py, and whichever
+        # new type folders get added later) rather than cherry-picking
+        # lease/ only, which is what went stale before and silently
+        # broke PSA support in a packaged build.
+        (os.path.join(app_dir, 'agreement_types'), 'agreement_types'),
+        # App module files actually imported at runtime - kept in sync
+        # with app.py's own top-of-file import list (see that file if
+        # this ever needs updating again): engine, xml_export, multi_file,
+        # field_variants, errors, app_logging, legal_companion,
+        # graph_client, plus app.py itself.
         (os.path.join(app_dir, 'engine.py'), '.'),
         (os.path.join(app_dir, 'xml_export.py'), '.'),
         (os.path.join(app_dir, 'app.py'), '.'),
+        (os.path.join(app_dir, 'multi_file.py'), '.'),
+        (os.path.join(app_dir, 'field_variants.py'), '.'),
+        (os.path.join(app_dir, 'errors.py'), '.'),
+        (os.path.join(app_dir, 'app_logging.py'), '.'),
+        (os.path.join(app_dir, 'legal_companion.py'), '.'),
+        (os.path.join(app_dir, 'graph_client.py'), '.'),
+        # Root-level field_anchors.json - lease_summary_tool.py's own
+        # fallback anchor config, separate from each agreement type's own
+        # per-type field_anchors.json (already covered by bundling the
+        # whole agreement_types/ directory above).
+        (os.path.join(app_dir, 'field_anchors.json'), '.'),
+        # Word templates - populate_template() looks for these next to
+        # the script/bundle root; without bundling them here, a frozen
+        # exe's first-run template auto-install (launcher.py's
+        # _setup_files) has nothing to find and copy.
+        (os.path.join(app_dir, 'SeedJura_Lease_Summary_FORM.docx'), '.'),
+        (os.path.join(app_dir, 'SeedJura_PSA_Summary_FORM.docx'), '.'),
         # Parent dir files needed
         (os.path.join(parent_dir, 'lease_summary_tool.py'), '.'),
         (os.path.join(parent_dir, 'redactor.py'), '.'),
+        # redaction_whitelist.txt - redactor.ContractRedactor() resolves
+        # this by a RELATIVE path, resolved against the process's current
+        # working directory. launcher.py's frozen-mode branch explicitly
+        # os.chdir()'s to the bundle root, so this has to land there too
+        # (not nested under a subfolder) for that relative lookup to work.
+        (os.path.join(parent_dir, 'redaction_whitelist.txt'), '.'),
     ],
     hiddenimports=[
         'uvicorn',
@@ -121,12 +152,28 @@ a = Analysis(
         'starlette.responses',
         'starlette.middleware',
         'starlette.staticfiles',
+        # FastAPI's own thin wrapper submodules - confirmed live that
+        # PyInstaller's analysis does NOT automatically infer these just
+        # because the underlying starlette.* module above is listed
+        # (fastapi.staticfiles failed to import in a real built exe with
+        # only starlette.staticfiles present).
+        'fastapi.staticfiles',
+        'fastapi.responses',
         'anyio',
         'anyio._backends',
         'anyio._backends._asyncio',
         'multipart',
         'python_multipart',
-        'openai',
+        # AWS Bedrock backend (replaced openai - see engine.py's own
+        # docstring on the migration). boto3/botocore pull in their own
+        # service-model JSON data via PyInstaller's bundled hook for
+        # boto3, but list the top-level packages explicitly rather than
+        # relying solely on Analysis()'s own import scanning to find them.
+        'boto3',
+        'botocore',
+        's3transfer',
+        # Legal Companion - JWT verification and Microsoft Graph calls.
+        'jwt',
         'httpx',
         'httpcore',
         'docx',
@@ -134,6 +181,7 @@ a = Analysis(
         'thefuzz',
         'Levenshtein',
         'PIL',
+        'pytesseract',
     ],
     hookspath=[],
     hooksconfig={{}},

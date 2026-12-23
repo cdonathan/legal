@@ -108,17 +108,21 @@ def _check_dependencies():
     except Exception:
         pass
 
-    # Check API key
+    # Check AWS credentials (Bedrock backend - replaced the old OpenAI API
+    # key check after the migration documented in engine.py). This is a
+    # cheap, local-only check (resolves whatever boto3's own credential
+    # chain would use - env vars, ~/.aws/credentials, or an IAM role) -
+    # it does NOT make a network call, so it can't confirm Bedrock access
+    # specifically, only that boto3 can find *some* credentials at all.
     try:
-        from lease_summary_tool import API_KEY_FILE
-        import os as _os
-        has_key = (_os.path.exists(API_KEY_FILE) or
-                   _os.environ.get("OPENAI_API_KEY"))
-        if has_key:
-            print("  [OK] OpenAI API key found")
+        import boto3
+        creds = boto3.Session().get_credentials()
+        if creds:
+            print("  [OK] AWS credentials found (required for AWS Bedrock)")
         else:
-            print("  [!] No OpenAI API key found.")
-            print(f"      Place your key in: {API_KEY_FILE}")
+            print("  [!] No AWS credentials found - required for AWS Bedrock.")
+            print("      Set AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY environment")
+            print("      variables, or configure a profile in ~/.aws/credentials.")
     except Exception:
         pass
 
@@ -141,16 +145,18 @@ def _setup_files():
         print(f"  Warning: Could not create {target_dir}: {e}")
         return
 
-    # Template
-    template_name = "SeedJura_Lease_Summary_FORM.docx"
-    target_template = os.path.join(target_dir, template_name)
-    if not os.path.exists(target_template):
-        # Look for template next to this script or in BASE_DIR
-        search_paths = [
-            BASE_DIR,
-            os.path.dirname(os.path.abspath(__file__)),
-            os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-        ]
+    # Templates - both agreement types, not just lease. The PSA template
+    # was never added here before, which meant a packaged exe only ever
+    # auto-installed the lease template on first run.
+    search_paths = [
+        BASE_DIR,
+        os.path.dirname(os.path.abspath(__file__)),
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+    ]
+    for template_name in ("SeedJura_Lease_Summary_FORM.docx", "SeedJura_PSA_Summary_FORM.docx"):
+        target_template = os.path.join(target_dir, template_name)
+        if os.path.exists(target_template):
+            continue
         for search in search_paths:
             source = os.path.join(search, template_name)
             if os.path.exists(source):
@@ -160,21 +166,11 @@ def _setup_files():
         else:
             print(f"  Warning: Template '{template_name}' not found to install.")
 
-    # API key
-    key_name = "openai_api_key.txt"
-    target_key = os.path.join(target_dir, key_name)
-    if not os.path.exists(target_key):
-        search_paths = [
-            BASE_DIR,
-            os.path.dirname(os.path.abspath(__file__)),
-            os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-        ]
-        for search in search_paths:
-            source = os.path.join(search, key_name)
-            if os.path.exists(source):
-                shutil.copy2(source, target_key)
-                print(f"  Installed API key: {target_key}")
-                break
+    # No equivalent auto-install step for AWS credentials (unlike the old
+    # single openai_api_key.txt file this replaced) - boto3's own
+    # credential chain (env vars / ~/.aws/credentials / IAM role) isn't a
+    # single file this app manages. See _check_dependencies() above for
+    # the first-run check that tells the user if nothing's configured.
 
     # Output folder
     output_dir = os.path.join(target_dir, "Summary_Output")

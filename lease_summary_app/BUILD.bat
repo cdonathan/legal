@@ -39,8 +39,9 @@ echo.
 echo To test: run dist\SeedJura\SeedJura.exe
 echo To distribute: zip the entire dist\SeedJura\ folder.
 echo.
-echo IMPORTANT: Users need an OpenAI API key.
-echo Place it in: C:\seedJura\openai_api_key.txt
-echo Or set environment variable: OPENAI_API_KEY
+echo IMPORTANT: Users need AWS credentials configured for AWS Bedrock
+echo (us-east-1). Either set environment variables:
+echo   AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY
+echo Or configure a profile in %%USERPROFILE%%\.aws\credentials
 echo.
 pause

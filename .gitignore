@@ -32,3 +32,10 @@ lease_summary_app/*.backup_*.docx
 lease_summary_app/_check_*.py
 lease_summary_app/_regression_*.py
 
+# PyInstaller build output - seedjura.spec is generated fresh by
+# build_exe.py every run, dist/ and build/ are its output. None of this
+# is source.
+lease_summary_app/build/
+lease_summary_app/dist/
+lease_summary_app/seedjura.spec
+
